@@ -103,6 +103,57 @@ it relative to its own module directory.
 
 ---
 
+## Where NR builds are indexed / NR 构建的索引来源
+
+This repository never points at a download for `nvngx_dlssnr.dll`, but the *version index* is not
+a secret, and pretending it does not exist would leave users unable to answer "is my copy the
+newest one?". The community mirror **[RankFTW/RHI](https://github.com/RankFTW/RHI)** keeps
+`dlss_manifest.json` — one `dlssnr` entry per build, newest first — and publishes each build as its
+own tag in `rhi-repo` (`dlssnr-310.9.16`, `dlssnr-310.8.SF-v2`, `dlssnr-310.8.Lecram`, ...).
+NVIDIA's own [DLSS SDK repository](https://github.com/NVIDIA/DLSS) ships Super Resolution, Ray
+Reconstruction and Frame Generation only; **no NR DLL exists in any of its tags**, and NR runtime
+versions reach users inside game updates. That is why the mirror is the only usable version list.
+
+`tools/check_dlssnr_update.py` reads exactly those two public artifacts (the manifest JSON and the
+`dlssnr-*` tag names) to compare them with the FileVersion of the local DLL. It downloads no
+binary, replaces nothing and treats no manifest field as integrity evidence — **the RHI manifest
+carries no checksums**, so bytes must be verified against a GitHub release asset digest or your
+own hash.
+
+本仓库从不指向 `nvngx_dlssnr.dll` 的下载地址，但**版本索引**不是秘密，装作它不存在只会让用户
+无法回答"我这一份是不是最新的"。社区镜像 **[RankFTW/RHI](https://github.com/RankFTW/RHI)**
+维护 `dlss_manifest.json`（每个构建一条 `dlssnr` 记录，最新的在最前），并在 `rhi-repo` 里用
+`dlssnr-310.9.16`、`dlssnr-310.8.SF-v2`、`dlssnr-310.8.Lecram` 这样的 tag 分别发布。
+NVIDIA 自己的 [DLSS SDK 仓库](https://github.com/NVIDIA/DLSS) 只发 Super Resolution、Ray
+Reconstruction 与 Frame Generation，**任何 tag 里都没有 NR 这一个 DLL**，NR 运行时的版本是跟着
+游戏更新发出去的 —— 所以这份镜像是目前唯一可用的版本清单。
+
+`tools/check_dlssnr_update.py` 读的就是这两个公开产物（manifest 的 JSON 与 `dlssnr-*` 的 tag 名），
+与本地 DLL 的 FileVersion 对照。它不下载任何二进制、不替换任何文件，也不把清单里的任何字段
+当作完整性凭据 —— **RHI 的 manifest 不带 checksum**，校验字节要靠 GitHub release asset 自带的
+digest 或你自己的哈希。
+
+### Acknowledgement / 致谢
+
+**To RankFTW and everyone who keeps the RHI mirror alive:** this project's engine work was
+developed build-by-build against what that list indexes — which build carries `WEIGHTS_HT`, which
+one adds `WEIGHTS_CC_SMALL_FP8`, which one is RTX 50 only, and which is actually newer than the
+copy on disk. Without it none of that comparison exists, and both the model selector in the panel
+and the update check in `tools/` would be guessing. Thank you for keeping the index.
+
+**致谢 RankFTW 与维护 RHI 镜像的每一个人：** 本项目的引擎开发是逐版对照那份清单做出来的 ——
+哪个构建带 `WEIGHTS_HT`、哪个多一个 `WEIGHTS_CC_SMALL_FP8`、哪个只给 RTX 50、手上这一份是不是
+真的更新。没有这份索引，这些对照全都不存在，面板里的模型选择和 `tools/` 里的版本检查也只能靠猜。
+谢谢你们把这份索引维护下来。
+
+This is an acknowledgement, **not** a redistribution grant: RHI is a community host, not an NVIDIA
+publisher, and the bytes it carries remain NVIDIA's (see the matrix above).
+
+这是**致谢**，不是再分发授权：RHI 是社区宿主而非 NVIDIA 的发布渠道，它承载的文件版权仍归 NVIDIA
+（见上表）。
+
+---
+
 ## Pre-release checklist / 发布前检查
 
 - [ ] `git ls-files` lists **no** `.dll`, `.lib`, or `.pdf` under the NVIDIA rules.

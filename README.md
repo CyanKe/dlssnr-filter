@@ -357,6 +357,53 @@ out = proc + (k − 1) · (proc − in)
 
 ---
 
+## 引擎版本检查
+
+引擎本体不在本仓库里（见 [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)），于是"我手上这版
+`nvngx_dlssnr.dll` 是不是最新的"没有官方页面可查：NVIDIA 的 DLSS SDK 仓库里**没有** NR 这一个
+DLL，NR 的版本是跟着游戏更新发出去的。`tools\check_dlssnr_update.py` 把两件事对起来：
+
+- **本地 DLL 的版本** —— 读它自己的 `RT_VERSION` 资源（与 `tools\inspect_nr_dll.py` 同一套
+  解析，不按文件名、也不按文件大小猜）；
+- **社区镜像 [RankFTW/RHI](https://github.com/RankFTW/RHI) 的清单** —— `dlss_manifest.json`
+  的 `dlssnr` 段，加上 `rhi-repo` 的 `dlssnr-*` tag 列表（tag 有时比 manifest 早几天出现）。
+
+```
+tools\check_dlssnr_update.bat                  ← 双击也行，带暂停
+python tools\check_dlssnr_update.py            ← 本地 + 镜像，人读
+python tools\check_dlssnr_update.py --json     ← 给脚本吃
+python tools\check_dlssnr_update.py --no-tags  ← 只问 manifest
+```
+
+退出码：`0` 已是最新 / `10` 有新版 / `11` 本地比镜像还新（值得回报上游）/ `2` DLL 读不出来。
+它只发两个请求（`raw.githubusercontent.com` 与 `api.github.com`），不下载、不替换、不加载任何 DLL。
+
+**版本号更高不等于该换。** 各构建带的网络与内核不一样：310.8.0 只有 `WEIGHTS_HT`，310.9.16
+多一个 `WEIGHTS_CC_SMALL_FP8`（面板「模型」一行里的 `CC-S` 段就是它）；架构覆盖也不同
+（310.8.0 只给 RTX 50，310.8.2 / 310.8.3 覆盖 20/30/40/50）。换之前先
+`python tools\inspect_nr_dll.py 候选DLL` 看它到底带了什么，换完在面板状态页确认引擎真的建起来了。
+
+---
+
+## 致谢
+
+这个滤镜能跑起来，靠的是有人先把路走出来 —— 其中第一位是 **RankFTW / [RHI](https://github.com/RankFTW/RHI)**。
+
+**RankFTW / RHI** 是社区里唯一把 DLSS「NR」运行时**按版本索引**起来的镜像：
+`dlss_manifest.json` 列出每个 `dlssnr` 构建及其版本标签，`rhi-repo` 用 `dlssnr-310.9.16`、
+`dlssnr-310.8.SF-v2`、`dlssnr-310.8.Lecram` 这样的 tag 各自独立发布。而 NVIDIA 自己的
+[DLSS SDK 仓库](https://github.com/NVIDIA/DLSS) 里根本没有 NR 这一个 DLL —— 它跟着游戏更新下发，
+既没有公开下载页，也没有版本目录。**没有 RHI 这份清单，本项目连"310.8.0 和 310.9.16 差在哪里、
+哪一版覆盖哪些架构、手上这版是不是最新"都无从对照。** 引擎开发期逐版对照、多模型选择
+（`自动` / `HT` / `CC-S`），以及上面那个版本检查，数据来源都是它。
+
+致谢不等于授权：**RHI 是社区宿主，不是 NVIDIA 的发布渠道**。镜像上的文件版权仍归 NVIDIA，
+本仓库据此**不收录、也不再分发**任何 NVIDIA 二进制（见 [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)）；
+镜像的清单本身也不带 checksum，所以脚本只读版本号，不拿它当完整性凭据 —— 要校验字节，
+请用 GitHub release asset 自带的 digest 或你自己的哈希。
+
+---
+
 ## 授权
 
 自有代码采用 **MIT**（见 [`LICENSE`](LICENSE)）。
