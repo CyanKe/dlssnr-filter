@@ -1,0 +1,460 @@
+diff --git a/Source/DX11VideoProcessor.cpp b/Source/DX11VideoProcessor.cpp
+index 26d78f6..3877d83 100644
+--- a/Source/DX11VideoProcessor.cpp
++++ b/Source/DX11VideoProcessor.cpp
+@@ -30,6 +30,7 @@
+ #include "VideoRenderer.h"
+ #include "Version.h"
+ #include "DX11VideoProcessor.h"
++#include "DlssNrProbe.h"
+ #include <ID3DVideoMemoryConfiguration.h>
+ #include "Shaders.h"
+ #include "Utils/CPUInfo.h"
+@@ -679,6 +680,8 @@ void CDX11VideoProcessor::ReleaseVP()
+ 		m_pDeviceContext->ClearState();
+ 	}
+ 
++	m_DlssNr.ReleaseTextures();
++
+ 	m_TexSrcVideo.Release();
+ 	m_TexConvertOutput.Release();
+ 	m_TexResize.Release();
+@@ -701,6 +704,8 @@ void CDX11VideoProcessor::ReleaseDevice()
+ {
+ 	DLog(L"CDX11VideoProcessor::ReleaseDevice()");
+ 
++	dlssnr_probe::ResetGpuQueries();
++	m_DlssNr.Detach();
+ 	ReleaseVP();
+ 	m_D3D11VP.ReleaseVideoDevice();
+ 
+@@ -1590,6 +1595,13 @@ HRESULT CDX11VideoProcessor::SetDevice(ID3D11Device *pDevice, ID3D11DeviceContex
+ 	HRESULT hr2 = m_D3D11VP.InitVideoDevice(m_pDevice, m_pDeviceContext, m_VendorId);
+ 	DLogIf(FAILED(hr2), L"CDX11VideoProcessor::SetDevice() : InitVideoDevice failed with error {}", HR2Str(hr2));
+ 
++	if (m_VendorId == PCIV_NVIDIA) {
++		if (m_DlssNr.Attach(m_pDevice, m_pDeviceContext)) {
++			CComQIPtr<IDXGIDevice1> pDXGIDev1(m_pDevice);
++			if (pDXGIDev1) pDXGIDev1->SetMaximumFrameLatency(4);
++		}
++	}
++
+ 	D3D11_SAMPLER_DESC SampDesc = {};
+ 	SampDesc.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+ 	SampDesc.AddressU = D3D11_TEXTURE_ADDRESS_CLAMP;
+@@ -1777,7 +1789,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
+ 		desc1.SampleDesc.Quality = 0;
+ 		desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+ 		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
+-			desc1.BufferCount = bHdrOutput ? 6 : 2;
++			desc1.BufferCount = bHdrOutput ? 6 : (m_DlssNr.IsAttached() ? 4 : 2);
+ 			desc1.Scaling = DXGI_SCALING_NONE;
+ 			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+ 		} else { // SWAPEFFECT_Discard or Windows 7
+@@ -1806,7 +1818,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
+ 		desc1.SampleDesc.Quality = 0;
+ 		desc1.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+ 		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
+-			desc1.BufferCount = bHdrOutput ? 6 : 2;
++			desc1.BufferCount = bHdrOutput ? 6 : (m_DlssNr.IsAttached() ? 4 : 2);
+ 			desc1.Scaling = DXGI_SCALING_NONE;
+ 			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+ 		} else { // SWAPEFFECT_Discard or Windows 7
+@@ -2477,24 +2489,50 @@ BOOL CDX11VideoProcessor::GetAlignmentSize(const CMediaType& mt, SIZE& Size)
+ 
+ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ {
++	dlssnr_probe::SampleScope probeScope;
++
+ 	REFERENCE_TIME rtStart, rtEnd;
+ 	if (FAILED(pSample->GetTime(&rtStart, &rtEnd))) {
+ 		rtStart = m_pFilter->m_FrameStats.GeTimestamp();
+ 	}
++	const double probeAfterGetTime = probeScope.on ? dlssnr_probe::NowMs() : 0.0;
++	if (probeScope.on) {
++		dlssnr_probe::Add(dlssnr_probe::FPssGetTime, probeAfterGetTime - probeScope.entry);
++	}
+ 	const REFERENCE_TIME rtFrameDur = m_pFilter->m_FrameStats.GetAverageFrameDuration();
++	const double probeAfterFrameDur = probeScope.on ? dlssnr_probe::NowMs() : 0.0;
++	if (probeScope.on) {
++		dlssnr_probe::Add(dlssnr_probe::FPssFrameDur, probeAfterFrameDur - probeAfterGetTime);
++	}
+ 	rtEnd = rtStart + rtFrameDur;
+ 
+ 	m_rtStart = rtStart;
+ 	CRefTime rtClock(rtStart);
+ 
++	const double probeBeforeCopy = probeScope.on ? dlssnr_probe::NowMs() : 0.0;
++	if (probeScope.on) {
++		dlssnr_probe::Add(dlssnr_probe::FPssBeforeCopy, probeBeforeCopy - probeAfterFrameDur);
++	}
+ 	HRESULT hr = CopySample(pSample);
++	const double probeAfterCopy = probeScope.on ? dlssnr_probe::NowMs() : 0.0;
++	if (probeScope.on) {
++		dlssnr_probe::Add(dlssnr_probe::FCopy, probeAfterCopy - probeScope.entry);
++	}
+ 	if (FAILED(hr)) {
+ 		m_RenderStats.failed++;
+ 		return hr;
+ 	}
+ 
+ 	// always Render(1) a frame after CopySample()
++	const double probeBeforeRender = probeScope.on ? dlssnr_probe::NowMs() : 0.0;
++	if (probeScope.on) {
++		dlssnr_probe::Add(dlssnr_probe::FPreRender, probeBeforeRender - probeAfterCopy);
++	}
+ 	hr = Render(1, rtStart);
++	const double probeAfterRender = probeScope.on ? dlssnr_probe::NowMs() : 0.0;
++	if (probeScope.on) {
++		dlssnr_probe::Add(dlssnr_probe::FRenderTotal, probeAfterRender - probeBeforeRender);
++	}
+ 	m_pFilter->m_DrawStats.Add(GetPreciseTick());
+ 	if (m_pFilter->m_filterState == State_Running) {
+ 		m_pFilter->StreamTime(rtClock);
+@@ -2511,6 +2549,9 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 	if (m_bDoubleFrames) {
+ 		if (rtEnd < rtClock) {
+ 			m_RenderStats.dropped2++;
++			if (probeScope.on) {
++				dlssnr_probe::Add(dlssnr_probe::FSampleTail, dlssnr_probe::NowMs() - probeAfterRender);
++			}
+ 			return S_FALSE; // skip frame
+ 		}
+ 
+@@ -2531,12 +2572,16 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
+ 		m_Syncs.Add(so);
+ 	}
+ 
++	if (probeScope.on) {
++		dlssnr_probe::Add(dlssnr_probe::FSampleTail, dlssnr_probe::NowMs() - probeAfterRender);
++	}
+ 	return hr;
+ }
+ 
+ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ {
+ 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
++	const double probeCopyStart = dlssnr_probe::NowMs();
+ 
+ 	uint64_t tick = GetPreciseTick();
+ 
+@@ -2875,7 +2920,13 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 		}
+ 	}
+ 
++	dlssnr_probe::Add(dlssnr_probe::FCopyMeta, dlssnr_probe::NowMs() - probeCopyStart);
++	const double probeD3QiStart = dlssnr_probe::NowMs();
++	double probeAfterSetInput = 0.0;
+ 	if (CComQIPtr<IMediaSampleD3D11> pMSD3D11 = pSample) {
++		dlssnr_probe::Add(dlssnr_probe::FCopyD3Qi, dlssnr_probe::NowMs() - probeD3QiStart);
++		dlssnr_probe::Add(dlssnr_probe::FCopyD3Flag, 1.0);
++		const double probeGet0 = dlssnr_probe::NowMs();
+ 		if (m_iSrcFromGPU != 11) {
+ 			m_iSrcFromGPU = 11;
+ 			updateStats = true;
+@@ -2891,6 +2942,7 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 
+ 		D3D11_TEXTURE2D_DESC desc = {};
+ 		pD3D11Texture2D->GetDesc(&desc);
++		dlssnr_probe::Add(dlssnr_probe::FCopyGet, dlssnr_probe::NowMs() - probeGet0);
+ 		if (desc.Format != m_srcDXGIFormat) {
+ 			return E_UNEXPECTED;
+ 		}
+@@ -2910,6 +2962,7 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 		}
+ #endif
+ 
++		const double probeSetInput0 = dlssnr_probe::NowMs();
+ 		if (m_D3D11VP.IsReady()) {
+ 			m_D3D11VP.SetInputVideoData(pD3D11Texture2D, pSample, ArraySlice, m_SampleFormat);
+ 		} else {
+@@ -2917,8 +2970,11 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 			D3D11_BOX srcBox = { 0, 0, 0, m_srcWidth, m_srcHeight, 1 };
+ 			m_pDeviceContext->CopySubresourceRegion(m_TexSrcVideo.pTexture, 0, 0, 0, 0, pD3D11Texture2D, ArraySlice, &srcBox);
+ 		}
++		probeAfterSetInput = dlssnr_probe::NowMs();
++		dlssnr_probe::Add(dlssnr_probe::FCopySetInput, probeAfterSetInput - probeSetInput0);
+ 	}
+ 	else {
++		const double probeCpuPath0 = dlssnr_probe::NowMs();
+ 		if (m_iSrcFromGPU != 0) {
+ 			m_iSrcFromGPU = 0;
+ 			updateStats = true;
+@@ -2935,13 +2991,18 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
+ 				m_pDeviceContext->CopyResource(m_D3D11VP.GetNextInputTexture(m_SampleFormat), m_TexSrcVideo.pTexture);
+ 			}
+ 		}
++		dlssnr_probe::Add(dlssnr_probe::FCopyCpuPath, dlssnr_probe::NowMs() - probeCpuPath0);
+ 	}
+ 
+ 	if (updateStats) {
+ 		UpdateStatsStatic();
+ 	}
+ 
++	m_DlssNr.MarkNewFrame(pSample->IsDiscontinuity() == S_OK);
+ 	m_RenderStats.copyticks = GetPreciseTick() - tick;
++	if (probeAfterSetInput > 0.0) {
++		dlssnr_probe::Add(dlssnr_probe::FCopyFinish, dlssnr_probe::NowMs() - probeAfterSetInput);
++	}
+ 
+ 	return hr;
+ }
+@@ -2950,6 +3011,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ {
+ 	CheckPointer(m_TexSrcVideo.pTexture, E_FAIL);
+ 	CheckPointer(m_pDXGISwapChain1, E_FAIL);
++	const double probeRenderStart = dlssnr_probe::NowMs();
+ 
+ 	if (field) {
+ 		m_FieldDrawn = field;
+@@ -2964,8 +3026,8 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 
+ 	uint64_t tick1 = GetPreciseTick();
+ 
+-	if (!m_windowRect.IsRectEmpty()) {
+-		// fill the BackBuffer with black
++	if (!m_windowRect.IsRectEmpty() && m_videoRect != m_windowRect) {
++		// fill the BackBuffer with black (skip when video covers 100% of backbuffer)
+ 		ID3D11RenderTargetView* pRenderTargetView;
+ 		if (S_OK == m_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &pRenderTargetView)) {
+ 			const FLOAT ClearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
+@@ -3076,9 +3138,13 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		}
+ 	}
+ 
++	const double probeBeforeProcess = dlssnr_probe::NowMs();
+ 	if (!m_renderRect.IsRectEmpty()) {
+ 		hr = Process(pBackBuffer, m_srcRect, m_videoRect, m_FieldDrawn == 2);
+ 	}
++	const double probeAfterProcess = dlssnr_probe::NowMs();
++	dlssnr_probe::Add(dlssnr_probe::FRenderPre, probeBeforeProcess - probeRenderStart);
++	dlssnr_probe::Add(dlssnr_probe::FProcessTotal, probeAfterProcess - probeBeforeProcess);
+ 
+ 	if (!m_pPSHalfOUtoInterlace) {
+ 		DrawSubtitles(pBackBuffer);
+@@ -3135,22 +3201,33 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		}
+ 	}
+ #endif
++	const double probeAfterPost = dlssnr_probe::NowMs();
++	dlssnr_probe::Add(dlssnr_probe::FPostDraw, probeAfterPost - probeAfterProcess);
++	dlssnr_probe::GpuStamp(m_pDeviceContext, 5);
++	dlssnr_probe::GpuEnd(m_pDeviceContext);
+ 
+ 	uint64_t tick3 = GetPreciseTick();
+ 	m_RenderStats.paintticks = tick3 - tick1;
+ 
++	const double probeBeforeVBlank = dlssnr_probe::NowMs();
+ 	if (m_bVBlankBeforePresent && m_pDXGIOutput) {
+ 		hr = m_pDXGIOutput->WaitForVBlank();
+ 		DLogIf(FAILED(hr), L"WaitForVBlank failed with error {}", HR2Str(hr));
+ 	}
+ 
++	const double probeBeforeSync = dlssnr_probe::NowMs();
++	dlssnr_probe::Add(dlssnr_probe::FVBlank, probeBeforeSync - probeBeforeVBlank);
+ 	if (m_bAdjustPresentTime) {
+ 		SyncFrameToStreamTime(frameStartTime);
+ 	}
+ 
++	const double probeBeforePresent = dlssnr_probe::NowMs();
++	dlssnr_probe::Add(dlssnr_probe::FSync, probeBeforePresent - probeBeforeSync);
+ 	g_bPresent = true;
+ 	hr = m_pDXGISwapChain1->Present(1, 0);
+ 	g_bPresent = false;
++	const double probeAfterPresent = dlssnr_probe::NowMs();
++	dlssnr_probe::Add(dlssnr_probe::FPresent, probeAfterPresent - probeBeforePresent);
+ 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
+ 
+ 	m_RenderStats.presentticks = GetPreciseTick() - tick3;
+@@ -3159,6 +3236,7 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
+ 		InitSwapChain(false);
+ 	}
+ 
++	dlssnr_probe::Add(dlssnr_probe::FRenderPostTotal, dlssnr_probe::NowMs() - probeAfterProcess);
+ 	return hr;
+ }
+ 
+@@ -3226,7 +3304,7 @@ void CDX11VideoProcessor::UpdateTexures()
+ 	HRESULT hr = S_OK;
+ 
+ 	if (m_D3D11VP.IsReady()) {
+-		if (m_bVPScaling) {
++		if (m_bVPScaling && !m_DlssNr.IsEnabled()) {
+ 			CSize texsize = m_videoRect.Size();
+ 			hr = m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11OutputFmt, texsize.cx, texsize.cy, Tex2D_DefaultShaderRTarget);
+ 			if (FAILED(hr)) {
+@@ -3671,6 +3749,7 @@ void CDX11VideoProcessor::DrawSubtitles(ID3D11Texture2D* pRenderTarget)
+ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const bool second)
+ {
+ 	HRESULT hr = S_OK;
++	const double probeProcStart = dlssnr_probe::NowMs();
+ 	m_bDitherUsed = false;
+ 	int rotation = m_iRotation;
+ 
+@@ -3678,10 +3757,11 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
+ 	Tex2D_t* pInputTexture = nullptr;
+ 
+ 	const UINT numSteps = GetPostScaleSteps();
++	const bool bDlssNrWant = m_DlssNr.IsEnabled();
+ 
+ 	if (m_D3D11VP.IsReady()) {
+ 		if (!(m_iSwapEffect == SWAPEFFECT_Discard && (m_VendorId == PCIV_AMDATI || m_VendorId == PCIV_INTEL))) {
+-			const bool bNeedShaderTransform =
++			const bool bNeedShaderTransform = bDlssNrWant ||
+ 				(m_TexConvertOutput.desc.Width != dstRect.Width() || m_TexConvertOutput.desc.Height != dstRect.Height() || m_bFlip
+ 				|| dstRect.right > m_windowRect.right || dstRect.bottom > m_windowRect.bottom)
+ 				|| (m_bHdrPassthroughSupport && (m_bHdrPassthrough || m_bHdrLocalToneMapping)); // At least on Nvidia we can sometimes get the "D3D11: Removing Device" error here when HDR Passthrough.
+@@ -3693,8 +3773,21 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
+ 			}
+ 		}
+ 
++		if (bDlssNrWant && (m_TexConvertOutput.desc.Width != m_srcRectWidth || m_TexConvertOutput.desc.Height != m_srcRectHeight)) {
++			m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11OutputFmt, m_srcRectWidth, m_srcRectHeight, Tex2D_DefaultShaderRTarget);
++		}
++
++		if (bDlssNrWant) {
++			dlssnr_probe::GpuBegin(m_pDevice, m_pDeviceContext);
++			dlssnr_probe::GpuStamp(m_pDeviceContext, 0);
++		}
++		const double probeVpStart = dlssnr_probe::NowMs();
+ 		CRect rect(0, 0, m_TexConvertOutput.desc.Width, m_TexConvertOutput.desc.Height);
+ 		hr = D3D11VPPass(m_TexConvertOutput.pTexture, rSrc, rect, second);
++		if (bDlssNrWant) {
++			dlssnr_probe::Add(dlssnr_probe::FVpSubmit, dlssnr_probe::NowMs() - probeVpStart);
++			dlssnr_probe::GpuStamp(m_pDeviceContext, 1);
++		}
+ 		pInputTexture = &m_TexConvertOutput;
+ 		rSrc = rect;
+ 		rotation = 0;
+@@ -3708,6 +3801,31 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
+ 		pInputTexture = &m_TexSrcVideo;
+ 	}
+ 
++	dlssnr_probe::Add(dlssnr_probe::FProcessPre, dlssnr_probe::NowMs() - probeProcStart);
++	const double probeBeforeBridge = dlssnr_probe::NowMs();
++	if (m_DlssNr.IsAttached() && pInputTexture && pInputTexture->pTexture &&
++		pInputTexture->desc.Width == (UINT)rSrc.Width() && pInputTexture->desc.Height == (UINT)rSrc.Height()) {
++		int colorMatrix = 0;
++		if (m_srcExFmt.VideoTransferMatrix == DXVA2_VideoTransferMatrix_BT601) colorMatrix = 1;
++		else if (m_srcExFmt.VideoTransferMatrix >= 4 || m_srcExFmt.VideoPrimaries == MFVideoPrimaries_BT2020) colorMatrix = 2;
++		const bool fullRange = (m_srcExFmt.NominalRange == DXVA2_NominalRange_0_255);
++		int tf = 0;
++		if (SourceIsHDR10() || m_Dovi.bValid || m_bVPUseRTXVideoHDR) tf = 1;
++		else if (m_srcExFmt.VideoTransferFunction == MFVideoTransFunc_HLG) tf = 2;
++		const float peakNits = (m_hdr10.bValid && m_hdr10.hdr10.MaxMasteringLuminance > 0)
++		    ? (float)m_hdr10.hdr10.MaxMasteringLuminance : 1000.0f;
++		const bool is10 = (m_srcParams.CDepth > 8) || (pInputTexture->desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM);
++		const double ivMs = (m_rtAvgTimePerFrame > 0) ? ((double)m_rtAvgTimePerFrame / 10000.0) : 0.0;
++		m_DlssNr.Configure((int)pInputTexture->desc.Width, (int)pInputTexture->desc.Height,
++		                   is10, colorMatrix, fullRange, tf, peakNits, ivMs);
++		pInputTexture = m_DlssNr.Process(m_pDevice, m_pDeviceContext, pInputTexture);
++	}
++	const double probeAfterBridge = dlssnr_probe::NowMs();
++	dlssnr_probe::Add(dlssnr_probe::FBridgeTotal, probeAfterBridge - probeBeforeBridge);
++	if (bDlssNrWant) {
++		dlssnr_probe::GpuStamp(m_pDeviceContext, 3);
++	}
++
+ 	if (numSteps) {
+ 		UINT step = 0;
+ 		Tex2D_t* pTex = m_TexsPostScale.GetFirstTex();
+@@ -3819,9 +3937,22 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
+ 		}
+ 	}
+ 	else {
+-		hr = ResizeShaderPass(*pInputTexture, pRenderTarget, rSrc, dstRect, rotation);
++		D3D11_TEXTURE2D_DESC rtDesc = {};
++		pRenderTarget->GetDesc(&rtDesc);
++		if (rSrc == dstRect && rotation == 0 && !m_bFlip &&
++			pInputTexture->desc.Width == rtDesc.Width && pInputTexture->desc.Height == rtDesc.Height &&
++			pInputTexture->desc.Format == rtDesc.Format) {
++			m_pDeviceContext->CopyResource(pRenderTarget, pInputTexture->pTexture);
++			hr = S_OK;
++		} else {
++			hr = ResizeShaderPass(*pInputTexture, pRenderTarget, rSrc, dstRect, rotation);
++		}
+ 	}
+ 
++	dlssnr_probe::Add(dlssnr_probe::FProcessTail, dlssnr_probe::NowMs() - probeAfterBridge);
++	if (bDlssNrWant) {
++		dlssnr_probe::GpuStamp(m_pDeviceContext, 4);
++	}
+ 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Process() : failed with error {}", HR2Str(hr));
+ 
+ 	return hr;
+@@ -4496,6 +4627,7 @@ void CDX11VideoProcessor::SetStereo3dTransform(int value)
+ 
+ void CDX11VideoProcessor::Flush()
+ {
++	m_DlssNr.MarkReset();
+ 	if (m_D3D11VP.IsReady()) {
+ 		m_D3D11VP.ResetFrameOrder();
+ 	}
+@@ -4872,6 +5004,7 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
+ 		str += std::format(L"\nHDR measured  : frame peak {:.0f}, used {:.0f} nits", m_fHdrMeasuredPeakNits, usedNits);
+ 	}
+ 	str.append(m_strStatsPresent);
++	str.append(m_DlssNr.StatsLine());
+ 
+ 	str += std::format(L"\nFrames        : {:5}, skipped: {}/{}, failed: {}",
+ 		m_pFilter->m_FrameStats.GetFrames(), m_pFilter->m_DrawStats.m_dropped, m_RenderStats.dropped2, m_RenderStats.failed);
+diff --git a/Source/DX11VideoProcessor.h b/Source/DX11VideoProcessor.h
+index a0f8581..73c5776 100644
+--- a/Source/DX11VideoProcessor.h
++++ b/Source/DX11VideoProcessor.h
+@@ -27,6 +27,7 @@
+ #include <map>
+ #include "IVideoRenderer.h"
+ #include "DX11Helper.h"
++#include "DlssNrBridge.h"
+ #include "D3D11VP.h"
+ #include "D3DUtil/D3D11Font.h"
+ #include "D3DUtil/D3D11Geometry.h"
+@@ -277,6 +278,8 @@ private:
+ 	void SetCallbackDevice();
+ 	void UpdateSubPic();
+ 
++	CDlssNrBridge m_DlssNr;
++
+ 	std::atomic_bool m_bDisplayModeChangeAfterHDRToggle = false;
+ 	CCritSec m_HDRToggleLock;
+ 
+diff --git a/Source/VideoRenderer.cpp b/Source/VideoRenderer.cpp
+index 45b837a..10a5b6d 100644
+--- a/Source/VideoRenderer.cpp
++++ b/Source/VideoRenderer.cpp
+@@ -30,6 +30,7 @@
+ #include "VideoRenderer.h"
+ #include "SubPic/XySubPicProvider.h"
+ #include "SubPic/XySubPicQueueImpl.h"
++#include "DlssNrProbe.h"
+ 
+ #define WM_SWITCH_FULLSCREEN (WM_APP + 0x1000)
+ 
+@@ -607,7 +608,14 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+ 
+ 	// It may return VFW_E_SAMPLE_REJECTED code to say don't bother
+ 
++	const double probeReceiveEntry = dlssnr_probe::Enabled() ? dlssnr_probe::NowMs() : 0.0;
++	if (dlssnr_probe::Enabled() && dlssnr_probe::St().havePrev) {
++		dlssnr_probe::Add(dlssnr_probe::FReceiveGap, probeReceiveEntry - dlssnr_probe::St().prevExit);
++	}
+ 	HRESULT hr = PrepareReceive(pSample);
++	if (dlssnr_probe::Enabled() && dlssnr_probe::St().havePrev) {
++		dlssnr_probe::Add(dlssnr_probe::FReceivePre, dlssnr_probe::NowMs() - probeReceiveEntry);
++	}
+ 	ASSERT(m_bInReceive == SUCCEEDED(hr));
+ 	if (FAILED(hr)) {
+ 		if (hr == VFW_E_SAMPLE_REJECTED) {
+@@ -643,7 +651,11 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
+ 	// awoken by the clock firing or by a state change. The rendering call
+ 	// will lock the critical section and check we can still render the data
+ 
++	const double probeWaitStart = dlssnr_probe::Enabled() ? dlssnr_probe::NowMs() : 0.0;
+ 	hr = WaitForRenderTime();
++	if (dlssnr_probe::Enabled() && dlssnr_probe::St().havePrev) {
++		dlssnr_probe::Add(dlssnr_probe::FSchedWait, dlssnr_probe::NowMs() - probeWaitStart);
++	}
+ 	if (FAILED(hr)) {
+ 		m_bInReceive = FALSE;
+ 		return NOERROR;

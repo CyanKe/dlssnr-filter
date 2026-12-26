@@ -1,143 +1,127 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="600" height="520" viewBox="0 0 600 520" font-family="Segoe UI, Microsoft YaHei, sans-serif">
-  <rect width="600" height="520" rx="10" fill="#161616" stroke="#2b2b2b"/>
-  <!-- title bar -->
-  <text x="14" y="26" fill="#e8e8e8" font-size="15" font-weight="600">DLSSNR 控制面板</text>
-  <text x="566" y="27" fill="#c0192a" font-size="17" font-weight="700" text-anchor="middle">&#215;</text>
-  <line x1="0" y1="40" x2="600" y2="40" stroke="#c0192a" stroke-opacity="0.55"/>
-
-  <!-- tab strip (参数 is the page this figure shows) -->
-  <g font-size="13" text-anchor="middle">
-    <rect x="12" y="52" width="78" height="30" rx="3" fill="#c0192a"/>
-    <text x="51" y="72" fill="#ffffff" font-weight="600">参数</text>
-    <rect x="96" y="52" width="78" height="30" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="135" y="72" fill="#d8d8d8">状态</text>
-    <rect x="180" y="52" width="78" height="30" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="219" y="72" fill="#d8d8d8">对比</text>
-    <rect x="424" y="52" width="78" height="30" rx="3" fill="#c0192a"/>
-    <text x="463" y="72" fill="#ffffff" font-weight="600">中文</text>
-    <rect x="508" y="52" width="78" height="30" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="547" y="72" fill="#d8d8d8">English</text>
-  </g>
-
-  <!-- layer count stepper + current-layer strip (2 layers; layer 2 is being edited) -->
-  <g font-size="13">
-    <text x="14" y="106" fill="#e8e8e8">层数</text>
-    <rect x="96" y="88" width="26" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="109" y="107" fill="#d8d8d8" text-anchor="middle">−</text>
-    <rect x="126" y="88" width="34" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="143" y="107" fill="#e8e8e8" text-anchor="middle">2</text>
-    <rect x="164" y="88" width="26" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="177" y="107" fill="#d8d8d8" text-anchor="middle">+</text>
-    <rect x="200" y="88" width="26" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="213" y="107" fill="#d8d8d8" text-anchor="middle">1</text>
-    <rect x="230" y="88" width="26" height="26" rx="3" fill="#c0192a"/>
-    <text x="243" y="107" fill="#ffffff" font-weight="600" text-anchor="middle">2</text>
-  </g>
-  <text x="14" y="131" fill="#969696" font-size="11">每层是一次完整推理；风格、滑块和自动遮罩都作用于「当前层」。成本随层数线性增加，2–3 层是实用范围。</text>
-
-  <!-- style segments -->
-  <g font-size="13" text-anchor="middle">
-    <text x="14" y="158" fill="#a0a0a0" font-size="12">风格</text>
-    <rect x="96" y="140" width="86" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="139" y="158" fill="#d8d8d8">默认</text>
-    <rect x="188" y="140" width="86" height="26" rx="3" fill="#c0192a"/>
-    <text x="231" y="158" fill="#ffffff" font-weight="600">自然</text>
-    <rect x="280" y="140" width="86" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="323" y="158" fill="#d8d8d8">电影</text>
-    <rect x="372" y="140" width="86" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="415" y="158" fill="#d8d8d8">风格3</text>
-  </g>
-
-  <!-- slider rows: label / track / readout / per-row Reset -->
-  <g font-size="13">
-    <text x="14" y="198" fill="#e8e8e8">强度</text>
-    <rect x="96" y="190" width="300" height="6" rx="3" fill="#2a2a2a"/>
-    <rect x="96" y="190" width="300" height="6" rx="3" fill="#c0192a"/>
-    <rect x="388" y="182" width="12" height="22" rx="2" fill="#d8d8d8"/>
-    <text x="418" y="198" fill="#e8e8e8">100%</text>
-    <rect x="492" y="182" width="76" height="24" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="530" y="199" fill="#d8d8d8" text-anchor="middle">重置</text>
-
-    <text x="14" y="240" fill="#e8e8e8">局部色调</text>
-    <rect x="96" y="232" width="300" height="6" rx="3" fill="#2a2a2a"/>
-    <rect x="96" y="232" width="300" height="6" rx="3" fill="#c0192a"/>
-    <rect x="388" y="224" width="12" height="22" rx="2" fill="#d8d8d8"/>
-    <text x="418" y="240" fill="#e8e8e8">100%</text>
-    <rect x="492" y="224" width="76" height="24" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="530" y="241" fill="#d8d8d8" text-anchor="middle">重置</text>
-
-    <text x="14" y="282" fill="#e8e8e8">局部结构</text>
-    <rect x="96" y="274" width="300" height="6" rx="3" fill="#2a2a2a"/>
-    <rect x="96" y="274" width="300" height="6" rx="3" fill="#c0192a"/>
-    <rect x="388" y="266" width="12" height="22" rx="2" fill="#d8d8d8"/>
-    <text x="418" y="282" fill="#e8e8e8">100%</text>
-    <rect x="492" y="266" width="76" height="24" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="530" y="283" fill="#d8d8d8" text-anchor="middle">重置</text>
-
-    <text x="14" y="324" fill="#e8e8e8">皮肤结构</text>
-    <rect x="96" y="316" width="300" height="6" rx="3" fill="#2a2a2a"/>
-    <rect x="96" y="316" width="14" height="6" rx="3" fill="#c0192a"/>
-    <rect x="102" y="308" width="12" height="22" rx="2" fill="#d8d8d8"/>
-    <text x="418" y="324" fill="#e8e8e8">0%</text>
-    <rect x="492" y="308" width="76" height="24" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="530" y="325" fill="#d8d8d8" text-anchor="middle">重置</text>
-  </g>
-
-  <!-- model row: which network inside nvngx_dlssnr.dll. This schematic omits the
-       rows that are not per-layer parameters -- "外推" (which sits directly
-       under 层数, above the style segments), and "处理分辨率" plus "上采样"
-       (which sit between 皮肤结构 and this row) -- because drawing them would
-       push every row below off the canvas. The real panel gives each its own
-       slider or segment row, readout and Reset. -->
-  <g font-size="13" text-anchor="middle">
-    <text x="14" y="358" fill="#a0a0a0" font-size="12" text-anchor="start">模型</text>
-    <rect x="96" y="340" width="86" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="139" y="358" fill="#d8d8d8">自动</text>
-    <rect x="188" y="340" width="86" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="231" y="358" fill="#d8d8d8">HT</text>
-    <rect x="280" y="340" width="86" height="26" rx="3" fill="#c0192a"/>
-    <text x="323" y="358" fill="#ffffff" font-weight="600">CC-S</text>
-    <rect x="372" y="340" width="86" height="26" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="415" y="358" fill="#d8d8d8">预设 3</text>
-  </g>
-
-  <!-- checkboxes -->
-  <g font-size="13" fill="#e8e8e8">
-    <rect x="14" y="394" width="18" height="18" rx="2" fill="#c0192a"/>
-    <path d="M18 403 l4 5 l7 -9" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
-    <text x="40" y="408">启用 DLSSNR</text>
-    <rect x="190" y="394" width="18" height="18" rx="2" fill="#1e1e1e" stroke="#4a4a4a"/>
-    <text x="216" y="408">自动遮罩</text>
-    <rect x="330" y="394" width="18" height="18" rx="2" fill="#c0192a"/>
-    <path d="M334 403 l4 5 l7 -9" fill="none" stroke="#fff" stroke-width="2.4" stroke-linecap="round"/>
-    <text x="356" y="408">启动时显示控制面板</text>
-  </g>
-
-  <!-- actions -->
-  <g font-size="13" text-anchor="middle">
-    <rect x="14" y="430" width="118" height="28" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="73" y="449" fill="#d8d8d8">重置为默认</text>
-    <rect x="376" y="430" width="96" height="28" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="424" y="449" fill="#d8d8d8">重新检测</text>
-    <rect x="482" y="430" width="86" height="28" rx="3" fill="#1e1e1e" stroke="#3a3a3a"/>
-    <text x="525" y="449" fill="#d8d8d8">打开日志</text>
-  </g>
-
-  <text x="14" y="488" fill="#969696" font-size="12">参数实时生效；取消勾选「启用 DLSSNR」为真正的直通。</text>
-
-  <!-- annotations -->
-  <g stroke="#4a90d9" stroke-width="1" fill="none">
-    <path d="M219 82 L219 96" stroke-dasharray="3 3"/>
-    <path d="M262 101 L290 101" stroke-dasharray="3 3"/>
-    <path d="M139 166 L139 176" stroke-dasharray="3 3"/>
-    <path d="M323 366 L323 380" stroke-dasharray="3 3"/>
-    <path d="M73 458 L73 472" stroke-dasharray="3 3"/>
-  </g>
-  <g fill="#7fb3e8" font-size="11">
-    <text x="228" y="96">① 第三个页签 = 暂停对比</text>
-    <text x="298" y="105">② 层数决定每帧跑几次完整推理，每层参数独立</text>
-    <text x="148" y="176">③ 风格 / 滑块 / 勾选都实时生效</text>
-    <text x="331" y="384">④ 模型＝DLL 里跑哪个网络，新旧可切（DLL 没带的会变灰）</text>
-    <text x="80" y="472">⑤ 勾掉总开关＝真正直通，可同屏 A/B</text>
-  </g>
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="712" viewBox="0 0 600 712" font-family="Segoe UI, Microsoft YaHei, sans-serif">
+<rect width="600" height="712" rx="10" fill="#141619" stroke="#30353C"/>
+<rect x="0" y="0" width="600" height="34" rx="10" fill="#1D2025"/>
+<rect x="0" y="26" width="600" height="8" fill="#1D2025"/>
+<text x="22" y="22" font-size="14" fill="#E6EAEF" font-weight="600">DLSSNR 控制面板</text>
+<text x="578" y="22" font-size="16" fill="#8B929B" text-anchor="end">×</text>
+<line x1="0" y1="34" x2="600" y2="34" stroke="#30353C"/>
+<rect x="0" y="34" width="600" height="48" fill="#1D2025"/>
+<rect x="22" y="43" width="86" height="30" rx="3" fill="#262B31"/>
+<text x="65" y="63" font-size="13" fill="#E6EAEF" font-weight="600" text-anchor="middle">参数</text>
+<rect x="114" y="43" width="86" height="30" rx="3" fill="#141619"/>
+<text x="157" y="63" font-size="13" fill="#8B929B" text-anchor="middle">状态</text>
+<rect x="212" y="43" width="92" height="30" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="258" y="63" font-size="13" fill="#E6EAEF" text-anchor="middle">对比 ▸</text>
+<rect x="402" y="43" width="84" height="30" rx="3" fill="#262B31" stroke="#62B5D4"/>
+<text x="444" y="63" font-size="13" fill="#E6EAEF" font-weight="600" text-anchor="middle">中文</text>
+<rect x="492" y="43" width="86" height="30" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="535" y="63" font-size="13" fill="#E6EAEF" text-anchor="middle">English</text>
+<line x1="0" y1="82" x2="600" y2="82" stroke="#30353C"/>
+<text x="22" y="112" font-size="15" fill="#E6EAEF" font-weight="600">启用 DLSSNR</text>
+<rect x="534" y="98" width="44" height="24" rx="12" fill="#2C6E86" stroke="#62B5D4"/>
+<circle cx="564" cy="110" r="9" fill="#E6EAEF"/>
+<text x="22" y="162" font-size="12" fill="#8B929B" font-weight="600">层</text>
+<text x="578" y="162" font-size="11" fill="#8B929B" text-anchor="end">每层一次完整推理，成本随层数线性增加</text>
+<text x="22" y="182" font-size="14" fill="#E6EAEF" font-weight="600">层数</text>
+<rect x="100" y="164" width="34" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="117" y="182" font-size="14" fill="#E6EAEF" text-anchor="middle">−</text>
+<rect x="138" y="164" width="40" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="158" y="182" font-size="14" fill="#E6EAEF" text-anchor="middle">3</text>
+<rect x="182" y="164" width="34" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="199" y="182" font-size="14" fill="#E6EAEF" text-anchor="middle">+</text>
+<rect x="224" y="167" width="2" height="20" fill="#4A4D4F"/>
+<rect x="236" y="164" width="28" height="26" rx="3" fill="#262B31" stroke="#62B5D4"/>
+<text x="250" y="182" font-size="13" fill="#E6EAEF" font-weight="600" text-anchor="middle">1</text>
+<rect x="268" y="164" width="28" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="282" y="182" font-size="13" fill="#E6EAEF" text-anchor="middle">2</text>
+<rect x="300" y="164" width="28" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="314" y="182" font-size="13" fill="#E6EAEF" text-anchor="middle">3</text>
+<text x="22" y="212" font-size="14" fill="#E6EAEF" font-weight="600">外推</text>
+<rect x="100" y="206" width="330" height="9" rx="4.5" fill="#30353C"/>
+<circle cx="196" cy="210.5" r="8" fill="#E6EAEF"/>
+<text x="440" y="212" font-size="13" fill="#E6EAEF">180%</text>
+<text x="578" y="212" font-size="12" fill="#8B929B" text-anchor="end">重置</text>
+<text x="22" y="248" font-size="12" fill="#8B929B" font-weight="600">当前层画质 · 第 1 层</text>
+<text x="578" y="248" font-size="11" fill="#8B929B" text-anchor="end">恢复本层</text>
+<text x="22" y="268" font-size="14" fill="#E6EAEF" font-weight="600">风格</text>
+<rect x="100" y="250" width="72" height="26" rx="3" fill="#262B31" stroke="#62B5D4"/>
+<text x="136" y="268" font-size="13" fill="#E6EAEF" font-weight="600" text-anchor="middle">默认</text>
+<rect x="178" y="250" width="72" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="214" y="268" font-size="13" fill="#E6EAEF" text-anchor="middle">自然</text>
+<rect x="256" y="250" width="72" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="292" y="268" font-size="13" fill="#E6EAEF" text-anchor="middle">电影</text>
+<rect x="334" y="250" width="72" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="370" y="268" font-size="13" fill="#E6EAEF" text-anchor="middle">风格3</text>
+<text x="22" y="298" font-size="14" fill="#E6EAEF" font-weight="600">强度</text>
+<rect x="100" y="292" width="330" height="9" rx="4.5" fill="#30353C"/>
+<circle cx="430" cy="296.5" r="8" fill="#E6EAEF"/>
+<text x="440" y="298" font-size="13" fill="#E6EAEF">100%</text>
+<text x="578" y="298" font-size="12" fill="#8B929B" text-anchor="end">重置</text>
+<text x="22" y="328" font-size="14" fill="#E6EAEF" font-weight="600">局部色调</text>
+<rect x="100" y="322" width="330" height="9" rx="4.5" fill="#30353C"/>
+<circle cx="265" cy="326.5" r="8" fill="#E6EAEF"/>
+<text x="440" y="328" font-size="13" fill="#E6EAEF">100%</text>
+<text x="578" y="328" font-size="12" fill="#8B929B" text-anchor="end">重置</text>
+<text x="22" y="358" font-size="14" fill="#E6EAEF" font-weight="600">局部结构</text>
+<rect x="100" y="352" width="330" height="9" rx="4.5" fill="#30353C"/>
+<circle cx="265" cy="356.5" r="8" fill="#E6EAEF"/>
+<text x="440" y="358" font-size="13" fill="#E6EAEF">100%</text>
+<text x="578" y="358" font-size="12" fill="#8B929B" text-anchor="end">重置</text>
+<text x="22" y="388" font-size="14" fill="#E6EAEF" font-weight="600">皮肤结构</text>
+<rect x="100" y="382" width="330" height="9" rx="4.5" fill="#30353C"/>
+<circle cx="100" cy="386.5" r="8" fill="#E6EAEF"/>
+<text x="440" y="388" font-size="13" fill="#E6EAEF">0%</text>
+<text x="578" y="388" font-size="12" fill="#8B929B" text-anchor="end">重置</text>
+<rect x="22" y="405" width="15" height="15" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="46" y="418" font-size="13" fill="#E6EAEF">自动遮罩</text>
+<text x="22" y="454" font-size="12" fill="#8B929B" font-weight="600">性能</text>
+<text x="578" y="454" font-size="11" fill="#8B929B" text-anchor="end">引擎跟不上时</text>
+<rect x="22" y="461" width="15" height="15" rx="3" fill="#2C6E86" stroke="#62B5D4"/>
+<path d="M25 468 l4 4 l6 -8" stroke="#E6EAEF" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="46" y="474" font-size="13" fill="#E6EAEF">丢帧保同步</text>
+<rect x="182" y="461" width="15" height="15" rx="3" fill="#2C6E86" stroke="#62B5D4"/>
+<path d="M185 468 l4 4 l6 -8" stroke="#E6EAEF" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="206" y="474" font-size="13" fill="#E6EAEF">降分辨率处理</text>
+<text x="46" y="504" font-size="13" fill="#E6EAEF" font-weight="600">处理分辨率</text>
+<rect x="132" y="499" width="300" height="5" rx="2.5" fill="#30353C"/>
+<rect x="132" y="499" width="150" height="5" rx="2.5" fill="#62B5D4"/>
+<circle cx="282" cy="501.5" r="7" fill="#E6EAEF"/>
+<text x="440" y="504" font-size="13" fill="#E6EAEF">50%</text>
+<text x="578" y="504" font-size="12" fill="#8B929B" text-anchor="end">重置</text>
+<text x="46" y="534" font-size="13" fill="#E6EAEF" font-weight="600">上采样</text>
+<rect x="132" y="516" width="96" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="180" y="534" font-size="12" fill="#E6EAEF" text-anchor="middle">经典(不推荐)</text>
+<rect x="234" y="516" width="96" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="282" y="534" font-size="12" fill="#E6EAEF" text-anchor="middle">比值</text>
+<rect x="336" y="516" width="96" height="26" rx="3" fill="#262B31" stroke="#62B5D4"/>
+<text x="384" y="534" font-size="12" fill="#E6EAEF" font-weight="600" text-anchor="middle">边缘感知</text>
+<text x="22" y="570" font-size="12" fill="#8B929B" font-weight="600">引擎</text>
+<text x="578" y="570" font-size="11" fill="#8B929B" text-anchor="end">切换会重建会话</text>
+<text x="22" y="590" font-size="14" fill="#E6EAEF" font-weight="600">模型</text>
+<rect x="100" y="572" width="78" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="139" y="590" font-size="13" fill="#E6EAEF" text-anchor="middle">自动</text>
+<rect x="184" y="572" width="78" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="223" y="590" font-size="13" fill="#E6EAEF" text-anchor="middle">HT</text>
+<rect x="268" y="572" width="78" height="26" rx="3" fill="#262B31" stroke="#62B5D4"/>
+<text x="307" y="590" font-size="13" fill="#E6EAEF" font-weight="600" text-anchor="middle">CC-S</text>
+<rect x="352" y="572" width="78" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="391" y="590" font-size="13" fill="#E6EAEF" text-anchor="middle">预设 3</text>
+<text x="22" y="620" font-size="14" fill="#E6EAEF" font-weight="600">光流</text>
+<rect x="100" y="602" width="60" height="26" rx="3" fill="#262B31" stroke="#62B5D4"/>
+<text x="130" y="620" font-size="13" fill="#E6EAEF" font-weight="600" text-anchor="middle">关闭</text>
+<rect x="166" y="602" width="60" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="196" y="620" font-size="13" fill="#E6EAEF" text-anchor="middle">HLSL</text>
+<rect x="232" y="602" width="60" height="26" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="262" y="620" font-size="13" fill="#E6EAEF" text-anchor="middle">NVOF</text>
+<rect x="22" y="638" width="96" height="28" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="70" y="656" font-size="13" fill="#E6EAEF" text-anchor="middle">重置为默认</text>
+<rect x="392" y="638" width="88" height="28" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="436" y="656" font-size="13" fill="#E6EAEF" text-anchor="middle">重新检测</text>
+<rect x="486" y="638" width="92" height="28" rx="3" fill="#1D2025" stroke="#30353C"/>
+<text x="532" y="656" font-size="13" fill="#E6EAEF" text-anchor="middle">打开日志</text>
+<rect x="0" y="678" width="600" height="34" fill="#1D2025"/>
+<line x1="0" y1="678" x2="600" y2="678" stroke="#30353C"/>
+<circle cx="26" cy="695" r="5" fill="#62B5D4"/>
+<text x="38" y="699" font-size="12" fill="#62B5D4">已启用</text>
+<text x="578" y="699" font-size="12" fill="#8B929B" text-anchor="end">CC-S · 3L · 50% · 6.0 ms</text>
 </svg>

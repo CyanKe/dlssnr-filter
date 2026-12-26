@@ -23,6 +23,9 @@ dlssnr_host.dll
 
 # --- the filter build output itself ---------------------------------------
 dlssnr_dshow.dll
+app/MpcVideoRenderer64.ax
+app/MpcVideoRenderer64.ax.manifest
+.mcp-trash/
 
 # --- SDKs, if anyone drops them here locally ------------------------------
 deps/
@@ -30,6 +33,9 @@ sdk_include/
 sdk_lib/
 rtx_video_sdk/
 rtx_sdk_legal/
+
+# --- generated comparison media (tools\run_exp_video.bat writes here) ----
+out/
 
 # --- build output ---------------------------------------------------------
 build/

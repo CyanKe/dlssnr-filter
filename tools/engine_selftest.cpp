@@ -178,7 +178,7 @@ int main(int argc, char** argv) {
     else          appDirBuf = L"D:\\VSCODE\\dlssnr-filter\\app";
     const wchar_t* appDir = appDirBuf.c_str();
 
-    if (!dlssnr::Init(W, H, appDir, "engine_selftest.log")) {
+    if (!dlssnr::Init(W, H, appDir, "build\\engine_selftest.log")) {
         printf("FAIL: dlssnr::Init returned false (see engine_selftest.log)\n");
         return 2;
     }
@@ -356,7 +356,7 @@ int main(int argc, char** argv) {
     // Set the chain length BEFORE Init: Init builds exactly g.opt.layerCount
     // features, and Shutdown inside Init releases the 1080p set first.
     dlssnr::SetOptions(OptsAllLayers(2, 1));
-    if (!dlssnr::Init(W, H, appDir, "engine_selftest.log", 50)) {
+    if (!dlssnr::Init(W, H, appDir, "build\\engine_selftest.log", 50)) {
         printf("FAIL: re-Init at 50%% failed (see engine_selftest.log)\n");
         ok = false;
     } else {
@@ -374,8 +374,75 @@ int main(int argc, char** argv) {
             verdict(dlssnr::ActiveLayers() == 2, "scaled chain has 2 features");
             verdict(d.meanAbs > 0.5 && d.pctGt2 > 1.0,
                     "scaled chain still changes the picture");
+
+            // Regression for edit-upsample Gain & single-layer zero-copy proxy:
+            // procups=2 must respond to extrapPct=200 (and clamp extrapPct<100 to 100).
+            std::vector<unsigned char> outEdit100, outEdit50, outEdit200;
+            dlssnr::Options oEdit = OptsAllLayers(1, 1);
+            oEdit.procUps = 2;
+            oEdit.extrapPct = 100;
+            dlssnr::SetOptions(oEdit);
+            bool editOk = RunCapture(inY, inUV, W, H, 6, outEdit100, outUV);
+            oEdit.extrapPct = 50; // must clamp to 100
+            dlssnr::SetOptions(oEdit);
+            editOk = editOk && RunCapture(inY, inUV, W, H, 6, outEdit50, outUV);
+            oEdit.extrapPct = 200;
+            dlssnr::SetOptions(oEdit);
+            editOk = editOk && RunCapture(inY, inUV, W, H, 6, outEdit200, outUV);
+            if (!editOk) {
+                printf("FAIL: scaled edit+extrap ProcessNv12\n"); ok = false;
+            } else {
+                Diff dClamp = compare(outEdit100, outEdit50, (size_t)W * H);
+                Diff dGain  = compare(outEdit100, outEdit200, (size_t)W * H);
+                printf("procups=2 extrap 50 vs 100 : max %d\n", dClamp.maxAbs);
+                printf("procups=2 extrap 200 vs 100: mean|d| %.2f   max %d   %.1f%% >2\n",
+                       dGain.meanAbs, dGain.maxAbs, dGain.pctGt2);
+                verdict(dClamp.maxAbs == 0, "extrap<100 clamps bit-identically to 100");
+                verdict(dGain.meanAbs > 0.2 && dGain.pctGt2 > 0.5,
+                        "procups=2 respects extrap Gain");
+            }
+
+            // Regression for audit #5: Classic mode (procups=0) at scaled resolution
+            // must NOT trigger an editPack SRV->COMMON D3D12 barrier mismatch.
+            dlssnr::Options oCls = OptsAllLayers(1, 1);
+            oCls.procUps = 0; oCls.extrapPct = 100;
+            dlssnr::SetOptions(oCls);
+            std::vector<unsigned char> outClsY, outClsUV;
+            bool clsOk = RunCapture(inY, inUV, W, H, 4, outClsY, outClsUV);
+            Diff dCls = clsOk ? compare(inY, outClsY, (size_t)W * H) : Diff{0,0,0};
+            verdict(clsOk && dCls.meanAbs > 0.5, "scaled Classic (procups=0) runs cleanly");
+
+            // Async double-buffered SubmitFrame/CompleteFrame MUST be bit-identical
+            // to synchronous ProcessNv12 on the exact same input sequence.
+            oCls.procUps = 2; dlssnr::SetOptions(oCls);
+            std::vector<unsigned char> syncY((size_t)W * H), syncUV((size_t)W * H / 2);
+            std::vector<unsigned char> pipeY((size_t)W * H), pipeUV((size_t)W * H / 2);
+            for (int f = 0; f < 6; ++f)
+                dlssnr::ProcessNv12(inY.data(), W, inUV.data(), W, syncY.data(), W, syncUV.data(), W, f == 0);
+            int prevSlot = -1;
+            bool pipeOk = true;
+            for (int f = 0; f < 6; ++f) {
+                int s = dlssnr::SubmitFrame(inY.data(), W, inUV.data(), W, f == 0, false);
+                if (s < 0) { pipeOk = false; break; }
+                if (prevSlot >= 0) pipeOk &= dlssnr::CompleteFrame(prevSlot, pipeY.data(), W, pipeUV.data(), W);
+                prevSlot = s;
+            }
+            if (prevSlot >= 0) pipeOk &= dlssnr::CompleteFrame(prevSlot, pipeY.data(), W, pipeUV.data(), W);
+            Diff dPipeY  = pipeOk ? compare(syncY,  pipeY,  syncY.size())  : Diff{99,99,99};
+            Diff dPipeUV = pipeOk ? compare(syncUV, pipeUV, syncUV.size()) : Diff{99,99,99};
+            printf("async pipeline vs sync    : Y max=%d  UV max=%d\n", dPipeY.maxAbs, dPipeUV.maxAbs);
+            verdict(pipeOk && dPipeY.maxAbs == 0 && dPipeUV.maxAbs == 0,
+                    "async double-buffered pipeline is bit-identical to sync");
         }
     }
+
+    // ------------------------------------------------------- Shutdown idempotence
+    // Regression: Shutdown() previously copied resource pointers into a local
+    // array and nulled only the copies, double-releasing on a second call.
+    printf("\n--- Shutdown() idempotence ---\n");
+    dlssnr::Shutdown();
+    dlssnr::Shutdown();
+    verdict(!dlssnr::Ready(), "double Shutdown() leaves engine safely unready");
 
     // ------------------------------------------------------- model selection
     // WHICH network inside nvngx_dlssnr.dll the features are created with. The
@@ -406,7 +473,7 @@ int main(int argc, char** argv) {
         std::vector<unsigned char> outModel[3];
         bool ran = true;
         for (int p = 0; p < 3; ++p) {
-            if (!dlssnr::Init(W, H, appDir, "engine_selftest.log", 100, p)) {
+            if (!dlssnr::Init(W, H, appDir, "build\\engine_selftest.log", 100, p)) {
                 printf("FAIL: dlssnr::Init with preset %d (see engine_selftest.log)\n", p);
                 ok = false; ran = false; break;
             }

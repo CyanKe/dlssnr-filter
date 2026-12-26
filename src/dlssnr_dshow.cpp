@@ -1,1538 +1,930 @@
-// ===========================================================================
-// dlssnr_dshow.cpp -- DirectShow transform filter wrapping the DLSSNR engine
-//
-// Copyright (c) 2026 Cyanke. MIT License -- see LICENSE at the repository root.
-// Original work: not derived from purkatyy/DLSS5-. Contains no NVIDIA code; it
-// loads the engine host (dlssnr_host2.dll) dynamically at runtime and degrades
-// to pass-through when that host is absent.
-//
-// The Windows SDK ships strmbase.lib but NOT streams.h, so CTransformFilter and
-// friends are unavailable (and there is no ATL). This filter is therefore fully
-// self-contained: it implements IPin / IMemInputPin / IBaseFilter directly and
-// reuses only the stock CLSID_MemoryAllocator for sample allocation.
-//
-// Why the engine drops in cleanly: dlssnr2_process() takes tightly packed
-// BGR24 in system memory. DirectShow's MEDIASUBTYPE_RGB24 is B,G,R in memory
-// (the Windows DIB convention -- the name lies, exactly like x2rgb10le did), so
-// it matches the engine's contract byte for byte with no channel swap.
-//
-// Design notes that matter:
-//   * Async init. Loading the network costs ~13 s. Blocking Connect() for that
-//     long would freeze the player, so init runs on a worker thread and every
-//     frame passes through untouched until the engine reports ready.
-//   * Never break playback. Missing DLL, init failure, unsupported size, or a
-//     process error all degrade to pass-through instead of failing the graph.
-//   * Reset on seek. DLSSNR carries temporal history (measured: stale history
-//     washes out within ~1 frame), so BeginFlush / discontinuity sets reset=1.
-//
-// ===========================================================================
+// dlssnr_dshow.cpp -- DirectShow transform filter wrapping the DLSSNR GPU engine.
+// Self-contained IPin / IMemInputPin / IBaseFilter with 2-slot async GPU delivery.
 #define WIN32_LEAN_AND_MEAN
 #define _CRT_SECURE_NO_WARNINGS
 #include <windows.h>
 #include <dshow.h>
 #include <strmif.h>
 #include <amvideo.h>
-#include <dvdmedia.h>      // VIDEOINFOHEADER2 / FORMAT_VideoInfo2
+#include <dvdmedia.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 #include <string>
-#include "dlssnr_engine.h"          // the built-in GPU engine
-#include "dlssnr_models.h"          // which network a preset selects (the panel's)
+#include "dlssnr_engine.h"
+#include "dlssnr_models.h"
+#include "dlssnr_logic.h"
 #if defined(_M_X64) || defined(_M_IX86)
-#include <intrin.h>      // __cpuid
-#include <tmmintrin.h>   // SSSE3 pshufb, for the vectorised colour conversion
+#include <intrin.h>
+#include "dlssnr_convert.h"
 #endif
-
-// ---------------------------------------------------------------------------
-// our filter CLSID: {3A44CEB0-B660-4131-A965-0EE8BA547C26}
-// Defined as a plain static GUID rather than DEFINE_GUID so this file needs no
-// INITGUID and cannot collide with the standard GUIDs that strmiids.lib owns.
-// ---------------------------------------------------------------------------
 static const GUID CLSID_DlssNrFilter =
 { 0x3a44ceb0, 0xb660, 0x4131, { 0xa9, 0x65, 0x0e, 0xe8, 0xba, 0x54, 0x7c, 0x26 } };
-
-// Property page CLSID: {7E4B1C2A-5D3F-4A18-9C6E-2B8F0D51A734}
-// Its own CLSID because the player's property frame creates the page itself,
-// via CoCreateInstance, once our filter hands it over from GetPages().
 static const GUID CLSID_DlssNrPage =
 { 0x7e4b1c2a, 0x5d3f, 0x4a18, { 0x9c, 0x6e, 0x2b, 0x8f, 0x0d, 0x51, 0xa7, 0x34 } };
-
 static const wchar_t* kFilterName = L"DLSS Neural Render (DLSSNR)";
 static const wchar_t* kIniName    = L"dlssnr_dshow.ini";
 static const wchar_t* kLogName    = L"dlssnr_dshow.log";
-static const wchar_t* kHostDll    = L"dlssnr_host2.dll";
-
-// I420 is not a well-known GUID in uuids.h (only IYUV/YV12/NV12 are), but it is
-// the conventional FOURCC-based subtype, so define it the standard way.
 static const GUID MEDIASUBTYPE_I420_G =
 { 0x30323449, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
-
+static const GUID MEDIASUBTYPE_P010_G =
+{ 0x30313050, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 } };
+// LAVFilters / MPC-VR / madVR IMediaSideData HDR metadata contract.
+static const GUID IID_IMediaSideData_G =
+{ 0xf940ae7f, 0x48eb, 0x4377, { 0x80, 0x6c, 0x8f, 0xc4, 0x8c, 0xab, 0x22, 0x92 } };
+static const GUID IID_MediaSideDataHDR_G =
+{ 0x53820dbc, 0xa7b8, 0x49c4, { 0xb1, 0x7b, 0xe5, 0x11, 0x59, 0x1a, 0x79, 0x0c } };
+static const GUID IID_MediaSideDataHDRContentLightLevel_G =
+{ 0x183ed511, 0x8910, 0x4262, { 0x88, 0xf6, 0x49, 0x46, 0xbc, 0x79, 0x9c, 0x84 } };
+static const GUID IID_MediaSideDataHDR10Plus_G =
+{ 0x1930d8ff, 0x4739, 0x4e42, { 0x91, 0x99, 0x3b, 0x2e, 0xde, 0xaa, 0x3b, 0xf2 } };
+static const GUID IID_MediaSideDataDOVIRPU_G =
+{ 0x07e72d33, 0xb94e, 0x43f7, { 0x85, 0x36, 0x1b, 0x93, 0xa2, 0xe9, 0xc0, 0xc2 } };
+static const GUID IID_MediaSideDataDOVIMetadata_G =
+{ 0xd56847a0, 0xf5a0, 0x49e0, { 0xb4, 0xe4, 0x0a, 0x99, 0xb6, 0x9e, 0x81, 0xe3 } };
+struct IMediaSideDataLocal : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE SetSideData(GUID guidType, const BYTE* pData, size_t size) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetSideData(GUID guidType, const BYTE** pData, size_t* pSize) = 0;
+};
+struct MediaSideDataHDRLocal {
+    double display_primaries_x[3], display_primaries_y[3];
+    double white_point_x, white_point_y;
+    double max_display_mastering_luminance, min_display_mastering_luminance;
+};
+struct MediaSideDataHDRCLLLocal { unsigned int MaxCLL, MaxFALL; };
+// Inline-buffered IMediaSample2 + IMediaSideData wrapper (zero malloc/free for HDR10/CLL).
+class CSideDataSample : public IMediaSample2, public IMediaSideDataLocal {
+public:
+    explicit CSideDataSample(IMediaSample* inner) : m_ref(1), m_inner(inner), m_inner2(nullptr), m_count(0) {
+        if (m_inner) { m_inner->AddRef(); m_inner->QueryInterface(IID_IMediaSample2, (void**)&m_inner2); }
+    }
+    ~CSideDataSample() {
+        for (int i = 0; i < m_count; ++i) if (m_entries[i].heap) free(m_entries[i].heap);
+        if (m_inner2) m_inner2->Release();
+        if (m_inner)  m_inner->Release();
+    }
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IMediaSample) { *ppv = static_cast<IMediaSample*>(this); AddRef(); return S_OK; }
+        if (riid == IID_IMediaSample2 && m_inner2)            { *ppv = static_cast<IMediaSample2*>(this); AddRef(); return S_OK; }
+        if (riid == IID_IMediaSideData_G)                     { *ppv = static_cast<IMediaSideDataLocal*>(this); AddRef(); return S_OK; }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override  { return InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() override { LONG r = InterlockedDecrement(&m_ref); if (r == 0) delete this; return r; }
+    STDMETHODIMP GetPointer(BYTE** pp) override { return m_inner->GetPointer(pp); }
+    STDMETHODIMP_(long) GetSize() override { return m_inner->GetSize(); }
+    STDMETHODIMP GetTime(REFERENCE_TIME* s, REFERENCE_TIME* e) override { return m_inner->GetTime(s, e); }
+    STDMETHODIMP SetTime(REFERENCE_TIME* s, REFERENCE_TIME* e) override { return m_inner->SetTime(s, e); }
+    STDMETHODIMP IsSyncPoint() override { return m_inner->IsSyncPoint(); }
+    STDMETHODIMP SetSyncPoint(BOOL b) override { return m_inner->SetSyncPoint(b); }
+    STDMETHODIMP IsPreroll() override { return m_inner->IsPreroll(); }
+    STDMETHODIMP SetPreroll(BOOL b) override { return m_inner->SetPreroll(b); }
+    STDMETHODIMP_(long) GetActualDataLength() override { return m_inner->GetActualDataLength(); }
+    STDMETHODIMP SetActualDataLength(long len) override { return m_inner->SetActualDataLength(len); }
+    STDMETHODIMP GetMediaType(AM_MEDIA_TYPE** pp) override { return m_inner->GetMediaType(pp); }
+    STDMETHODIMP SetMediaType(AM_MEDIA_TYPE* p) override { return m_inner->SetMediaType(p); }
+    STDMETHODIMP IsDiscontinuity() override { return m_inner->IsDiscontinuity(); }
+    STDMETHODIMP SetDiscontinuity(BOOL b) override { return m_inner->SetDiscontinuity(b); }
+    STDMETHODIMP GetMediaTime(LONGLONG* s, LONGLONG* e) override { return m_inner->GetMediaTime(s, e); }
+    STDMETHODIMP SetMediaTime(LONGLONG* s, LONGLONG* e) override { return m_inner->SetMediaTime(s, e); }
+    STDMETHODIMP GetProperties(DWORD cb, BYTE* pb) override { return m_inner2 ? m_inner2->GetProperties(cb, pb) : E_NOTIMPL; }
+    STDMETHODIMP SetProperties(DWORD cb, const BYTE* pb) override { return m_inner2 ? m_inner2->SetProperties(cb, pb) : E_NOTIMPL; }
+    STDMETHODIMP SetSideData(GUID guidType, const BYTE* pData, size_t size) override {
+        if (!pData && size > 0) return E_POINTER;
+        int idx = -1;
+        for (int i = 0; i < m_count; ++i) if (IsEqualGUID(m_entries[i].guid, guidType)) { idx = i; break; }
+        if (idx < 0) { if (m_count >= 8) return E_OUTOFMEMORY; idx = m_count++; m_entries[idx] = Entry{}; m_entries[idx].guid = guidType; }
+        Entry& e = m_entries[idx];
+        if (e.heap) { free(e.heap); e.heap = nullptr; }
+        e.size = 0;
+        if (size == 0) return S_OK;
+        BYTE* dst = e.inlineBuf;
+        if (size > sizeof(e.inlineBuf)) { e.heap = (BYTE*)malloc(size); if (!e.heap) return E_OUTOFMEMORY; dst = e.heap; }
+        memcpy(dst, pData, size);
+        e.size = size;
+        return S_OK;
+    }
+    STDMETHODIMP GetSideData(GUID guidType, const BYTE** pData, size_t* pSize) override {
+        if (!pData || !pSize) return E_POINTER;
+        for (int i = 0; i < m_count; ++i) {
+            if (IsEqualGUID(m_entries[i].guid, guidType)) {
+                *pData = m_entries[i].heap ? m_entries[i].heap : m_entries[i].inlineBuf;
+                *pSize = m_entries[i].size;
+                return S_OK;
+            }
+        }
+        *pData = nullptr; *pSize = 0; return E_FAIL;
+    }
+private:
+    struct Entry { GUID guid{}; BYTE* heap = nullptr; size_t size = 0; BYTE inlineBuf[128]{}; };
+    LONG m_ref; IMediaSample* m_inner; IMediaSample2* m_inner2;
+    Entry m_entries[8]; int m_count;
+};
 // ---------------------------------------------------------------------------
-// module dir + logging
+// module dir + bounded logging
 // ---------------------------------------------------------------------------
-static HMODULE       g_hModule = nullptr;
-static wchar_t       g_dir[MAX_PATH] = L"";
+static HMODULE          g_hModule = nullptr;
+static wchar_t          g_dir[MAX_PATH] = L"";
 static CRITICAL_SECTION g_logLock;
-static bool          g_logLockInit = false;
-
+static bool             g_logLockInit = false;
 static void LogRaw(const char* fmt, ...) {
     if (!g_logLockInit) return;
     EnterCriticalSection(&g_logLock);
     wchar_t path[MAX_PATH];
     _snwprintf_s(path, _countof(path), _TRUNCATE, L"%s\\%s", g_dir, kLogName);
-
-    // Keep the log bounded: a player may hold this DLL for days. Rotate once
-    // past the cap so the file stays inspectable instead of growing forever.
-    static const LONGLONG kMaxBytes = 4 * 1024 * 1024;
     WIN32_FILE_ATTRIBUTE_DATA fad;
     if (GetFileAttributesExW(path, GetFileExInfoStandard, &fad)) {
-        LONGLONG sz = ((LONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
-        if (sz > kMaxBytes) {
-            wchar_t old[MAX_PATH];
-            _snwprintf_s(old, _countof(old), _TRUNCATE, L"%s.old", path);
-            DeleteFileW(old);
-            MoveFileW(path, old);
+        if ((((LONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow) > 4 * 1024 * 1024) {
+            wchar_t old[MAX_PATH]; _snwprintf_s(old, _countof(old), _TRUNCATE, L"%s.old", path);
+            DeleteFileW(old); MoveFileW(path, old);
         }
     }
-
     FILE* f = nullptr;
-    _wfopen_s(&f, path, L"a");       // plain "a": ", ccs=UTF-8" + vfprintf crashes
+    _wfopen_s(&f, path, L"a");
     if (f) {
         SYSTEMTIME st; GetLocalTime(&st);
         fprintf(f, "[%02d:%02d:%02d.%03d] ", st.wHour, st.wMinute, st.wSecond, st.wMilliseconds);
-        va_list ap; va_start(ap, fmt);
-        vfprintf(f, fmt, ap);
-        va_end(ap);
-        fprintf(f, "\n");
-        fclose(f);
+        va_list ap; va_start(ap, fmt); vfprintf(f, fmt, ap); va_end(ap);
+        fprintf(f, "\n"); fclose(f);
     }
     LeaveCriticalSection(&g_logLock);
 }
-
 // ---------------------------------------------------------------------------
-// shared-memory control channel
-//
-// Answers two questions at once:
-//   "is the filter actually loaded and running?"  -> the filter publishes
-//      counters + status here, and the panel shows a live heartbeat.
-//   "can I tune params while watching?"           -> the panel writes requested
-//      values here and the filter applies them to the NEXT frame.
-//
-// All four DLSSNR parameters were measured to take effect mid-session without
-// re-creating the feature, so no restart is needed when they change.
+// shared-memory control channel (offsets locked to tools/read_telemetry.py)
 // ---------------------------------------------------------------------------
-// _v2 because the layout grew (the late-frame counters). Sharing one mapping
-// name with an older build would mean either side mapping a view smaller than
-// the struct it dereferences -- i.e. an access violation inside the player --
-// so a new field block gets a new name instead of a version check.
-// The trailing version is part of the LAYOUT, not of the product: a reader that
-// was built against the 380-byte v2 struct must never attach to the 396-byte v4
-// one and read the last fields as garbage, so a layout change renames the block.
-static const wchar_t* kSharedName = L"Local\\DLSSNR_DShow_Shared_v4";
-static const unsigned int kSharedMagic = 0x4E534C44;   // 'DLSN'
-
+static const wchar_t*     kSharedName  = L"Local\\DLSSNR_DShow_Shared_v4";
+static const unsigned int kSharedMagic = 0x4E534C44;
 #pragma pack(push, 1)
 struct SharedState {
-    // ---- header ----
-    unsigned int magic;
-    unsigned int version;
-    unsigned int structSize;
-    unsigned int pad0;
-
-    // ---- published BY THE FILTER (status / telemetry) ----
-    volatile long heartbeat;        // bumped every frame; proves it is loaded
-    volatile long framesSeen;       // Receive() calls that produced output
-    volatile long framesProcessed;  // frames the engine actually ran on
-    volatile long framesPassthrough;
-    volatile int  engineReady;      // 1 once the model finished loading
-    volatile int  engineGaveUp;     // 1 if init failed permanently
-    volatile int  engineW, engineH; // engine session size
-    volatile int  videoW, videoH;   // current video geometry
-    volatile int  inputBpp;         // 3 = BGR24 (fast path), 4 = BGR32
-    volatile int  enabled;          // master switch currently in effect
-    volatile float lastProcessMs;   // per-frame engine cost (EMA)
-    volatile long pid;              // owning process id
-    volatile int  lastReason;       // why pass-through (see enum below)
-    volatile int  reqApplied;       // last reqSeq the filter has applied
-    wchar_t status[128];            // human-readable one-liner
-
-    // ---- written BY THE PANEL (requested parameters) ----
-    // The panel bumps reqSeq after writing; the filter applies and echoes into
-    // reqApplied, so the panel can confirm the change actually landed.
+    unsigned int magic, version, structSize, pad0;
+    volatile long  heartbeat, framesSeen, framesProcessed, framesPassthrough;
+    volatile int   engineReady, engineGaveUp, engineW, engineH, videoW, videoH, inputBpp, enabled;
+    volatile float lastProcessMs;
+    volatile long  pid;
+    volatile int   lastReason, reqApplied;
+    wchar_t        status[128];
     volatile long  reqSeq;
-    volatile int   reqEnabled;
-    volatile int   reqStyle;
-    volatile float reqIntensity;    // 0..1
-    volatile float reqLocalTone;    // 0..1
-    volatile float reqLocalStruct;  // 0..1
-    volatile float reqMix;          // reserved
-
-    // ---- late-frame policy ----
-    // Appended at the END on purpose: every field above keeps the offset it had,
-    // so a reader that stops early still reads a valid prefix.
-    volatile long  framesDropped;  // frames discarded because they were late
-    volatile int   dropEnabled;    // the switch, as currently in effect
-    volatile float dropPct;        // framesDropped / framesSeen, 0..100
-    volatile float dropLagMs;      // lateness measured at the last decision
-
-    // ---- layers ----
-    // Also appended at the end, for the same reason. Per-layer PARAMETERS are
-    // deliberately not published here: the control panel lives in this process
-    // and drives Engine::SetOptions() directly, so shipping the whole chain
-    // through the shared block would create a second source of truth for it.
-    // What an outside reader does need is how many passes are actually running,
-    // because that is what the per-frame cost is proportional to.
-    volatile int layersActive;     // NGX features the engine has live right now
-    volatile int layersRequested;  // layers the chain is configured for
-
-    // ---- which network the frame goes through ----
-    // Appended at the end, for the same reason as everything above. The panel
-    // and the ini own the REQUEST; `applied` is what the engine actually created
-    // its features with, and the two differ when the DLL refused the request and
-    // the engine fell back to its own default (dlssnr::ModelFellBack()).
-    volatile int modelRequested;   // DLSSNR.Hint.Render.Preset asked for
-    volatile int modelApplied;     // the one the live features were made with
+    volatile int   reqEnabled, reqStyle;
+    volatile float reqIntensity, reqLocalTone, reqLocalStruct, reqMix;
+    volatile long  framesDropped;
+    volatile int   dropEnabled;
+    volatile float dropPct, dropLagMs;
+    volatile int   layersActive, layersRequested;
+    volatile int   modelRequested, modelApplied;
 };
 #pragma pack(pop)
-
-// tools\read_telemetry.py reads this struct as raw bytes at fixed offsets, so a
-// silent layout change would make it print another field's value. Pin the
-// offsets: adding a field means touching the mapping name above, this list and
-// the constants in that script, all on purpose.
-static_assert(sizeof(SharedState) == 396,                "update tools\\read_telemetry.py");
-static_assert(offsetof(SharedState, status)       == 80, "update tools\\read_telemetry.py");
-static_assert(offsetof(SharedState, framesDropped) == 364, "update tools\\read_telemetry.py");
-static_assert(offsetof(SharedState, dropEnabled)   == 368, "update tools\\read_telemetry.py");
-static_assert(offsetof(SharedState, dropPct)       == 372, "update tools\\read_telemetry.py");
-static_assert(offsetof(SharedState, dropLagMs)     == 376, "update tools\\read_telemetry.py");
+static_assert(sizeof(SharedState) == 396,                    "update tools\\read_telemetry.py");
+static_assert(offsetof(SharedState, status)          ==  80, "update tools\\read_telemetry.py");
+static_assert(offsetof(SharedState, framesDropped)   == 364, "update tools\\read_telemetry.py");
+static_assert(offsetof(SharedState, dropEnabled)     == 368, "update tools\\read_telemetry.py");
+static_assert(offsetof(SharedState, dropPct)         == 372, "update tools\\read_telemetry.py");
+static_assert(offsetof(SharedState, dropLagMs)       == 376, "update tools\\read_telemetry.py");
 static_assert(offsetof(SharedState, layersActive)    == 380, "update tools\\read_telemetry.py");
 static_assert(offsetof(SharedState, layersRequested) == 384, "update tools\\read_telemetry.py");
 static_assert(offsetof(SharedState, modelRequested)  == 388, "update tools\\read_telemetry.py");
 static_assert(offsetof(SharedState, modelApplied)    == 392, "update tools\\read_telemetry.py");
-
-// pass-through reason codes (mirrored by the panel)
 enum {
-    kReasonNone = 0,
-    kReasonNotReady,      // still loading
-    kReasonDisabled,      // enabled=0
-    kReasonBpp,           // input is not BGR24
-    kReasonSizeMismatch,  // geometry differs from the engine session
-    kReasonProcessFail,   // engine returned an error
-    kReasonGiveUp,        // init failed permanently
+    kReasonNone = 0, kReasonNotReady, kReasonDisabled, kReasonBpp,
+    kReasonSizeMismatch, kReasonProcessFail, kReasonGiveUp,
 };
-
-static HANDLE      g_map = nullptr;
+static HANDLE       g_map    = nullptr;
 static SharedState* g_shared = nullptr;
-
 static void OpenShared() {
     if (g_shared) return;
-    // Create the mapping. If the panel (or another filter instance) already made
-    // it, we simply attach to the existing block.
-    // NOTE the argument order: (hFile, attrs, protect, maxSizeHIGH, maxSizeLOW,
-    // name). Passing the size in the HIGH slot asks for size*2^32 bytes, which
-    // fails with ERROR_NO_SYSTEM_RESOURCES (1455).
     const DWORD size = (DWORD)sizeof(SharedState);
-    g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
-                               0, size, kSharedName);
+    g_map = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, size, kSharedName);
     if (!g_map) { LogRaw("shared: CreateFileMapping failed err=%lu", GetLastError()); return; }
     void* p = MapViewOfFile(g_map, FILE_MAP_ALL_ACCESS, 0, 0, size);
-    if (!p) { LogRaw("shared: MapViewOfFile failed err=%lu", GetLastError()); CloseHandle(g_map); g_map = nullptr; return; }
+    if (!p) { CloseHandle(g_map); g_map = nullptr; return; }
     g_shared = (SharedState*)p;
-
-    // Initialise only if we are the creator (magic not already valid).
     if (g_shared->magic != kSharedMagic) {
         ZeroMemory((void*)g_shared, sizeof(SharedState));
-        g_shared->magic = kSharedMagic;
-        g_shared->version = 4;      // 4 = the model presets at the end
-        g_shared->structSize = (unsigned int)sizeof(SharedState);
-        // sensible defaults for the requested block
-        g_shared->reqEnabled = 1;
-        g_shared->reqStyle = 0;
-        g_shared->reqIntensity = 1.0f;
-        g_shared->reqLocalTone = 1.0f;
-        g_shared->reqLocalStruct = 1.0f;
-        g_shared->reqSeq = 0;
+        g_shared->magic = kSharedMagic; g_shared->version = 4; g_shared->structSize = (unsigned int)sizeof(SharedState);
+        g_shared->reqEnabled = 1; g_shared->reqIntensity = g_shared->reqLocalTone = g_shared->reqLocalStruct = 1.0f;
     }
     g_shared->pid = (long)GetCurrentProcessId();
-    LogRaw("shared: attached (%u bytes)", (unsigned)sizeof(SharedState));
 }
-
 static void CloseShared() {
     if (g_shared) { UnmapViewOfFile((void*)g_shared); g_shared = nullptr; }
-    if (g_map) { CloseHandle(g_map); g_map = nullptr; }
+    if (g_map)    { CloseHandle(g_map); g_map = nullptr; }
 }
-
-static void SetStatus(int reason, const char* fmt, ...) {
+static void SetStatus(int reason, const char* s) {
     if (!g_shared) return;
     g_shared->lastReason = reason;
-    va_list ap; va_start(ap, fmt);
-    char buf[128];
-    _vsnprintf_s(buf, sizeof(buf), _TRUNCATE, fmt, ap);
-    va_end(ap);
-    MultiByteToWideChar(CP_UTF8, 0, buf, -1, g_shared->status, 128);
+    MultiByteToWideChar(CP_UTF8, 0, s ? s : "", -1, g_shared->status, 128);
     g_shared->status[127] = 0;
 }
-
-// ---------------------------------------------------------------------------
-// interface-probe logging
-//
-// When a player silently refuses to use a filter, the question that matters is
-// "what did it ASK for?". QueryInterface probes are the answer, so log each
-// distinct IID once per process (deduplicated to keep the log readable).
-// ---------------------------------------------------------------------------
-static void GuidToStr(const GUID& g, char* out, size_t n) {
-    _snprintf_s(out, n, _TRUNCATE,
-                "%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X",
-                (unsigned long)g.Data1, g.Data2, g.Data3,
-                g.Data4[0], g.Data4[1], g.Data4[2], g.Data4[3],
-                g.Data4[4], g.Data4[5], g.Data4[6], g.Data4[7]);
-}
-
-// Returns a human name for the IIDs a player is likely to probe, so the log is
-// readable without a GUID table.
-static const char* KnownIidName(const GUID& g) {
-    if (g == IID_IUnknown)          return "IUnknown";
-    if (g == IID_IPin)              return "IPin";
-    if (g == IID_IMemInputPin)      return "IMemInputPin";
-    if (g == IID_IBaseFilter)       return "IBaseFilter";
-    if (g == IID_IMediaFilter)      return "IMediaFilter";
-    if (g == IID_IPersist)          return "IPersist";
-    if (g == IID_IEnumPins)         return "IEnumPins";
-    if (g == IID_IEnumMediaTypes)   return "IEnumMediaTypes";
-    if (g == IID_IMemAllocator)     return "IMemAllocator";
-    if (g == IID_IMediaSample)      return "IMediaSample";
-    if (g == IID_IQualityControl)   return "IQualityControl";
-    if (g == IID_IAMStreamConfig)   return "IAMStreamConfig";
-    if (g == IID_IKsPropertySet)    return "IKsPropertySet";
-    if (g == IID_ISpecifyPropertyPages) return "ISpecifyPropertyPages";
-    if (g == IID_IMediaPosition)    return "IMediaPosition";
-    if (g == IID_IMediaSeeking)     return "IMediaSeeking";
-    if (g == IID_IVideoWindow)      return "IVideoWindow";
-    if (g == IID_IBasicVideo)       return "IBasicVideo";
-    if (g == IID_IPersistStream)    return "IPersistStream";
-    if (g == IID_IAMFilterMiscFlags) return "IAMFilterMiscFlags";
-    return "(unnamed)";
-}
-
-// Logs the first N distinct probes; beyond that it stays quiet so a player that
-// polls in a loop cannot flood the file.
 static void LogProbeOnce(const wchar_t* who, const GUID& iid, bool supported) {
-    // narrow the (ASCII) pin name for the logger
-    char whoA[64];
-    WideCharToMultiByte(CP_UTF8, 0, who, -1, whoA, sizeof(whoA), nullptr, nullptr);
-
-    static GUID seen[64];
-    static int  seenN = 0;
-    static CRITICAL_SECTION lk;
-    static bool init = false;
-    if (!init) { InitializeCriticalSection(&lk); init = true; }
-
-    EnterCriticalSection(&lk);
-    for (int i = 0; i < seenN; ++i) {
-        if (memcmp(&seen[i], &iid, sizeof(GUID)) == 0) { LeaveCriticalSection(&lk); return; }
-    }
+    static GUID seen[64]; static int seenN = 0;
+    static SRWLOCK lk = SRWLOCK_INIT;
+    AcquireSRWLockExclusive(&lk);
+    for (int i = 0; i < seenN; ++i)
+        if (memcmp(&seen[i], &iid, sizeof(GUID)) == 0) { ReleaseSRWLockExclusive(&lk); return; }
     if (seenN < 64) seen[seenN++] = iid;
-    LeaveCriticalSection(&lk);
-
-    char s[64];
-    GuidToStr(iid, s, sizeof(s));
-    const char* nm = KnownIidName(iid);
-    if (strcmp(nm, "(unnamed)") == 0)
-        LogRaw("PROBE %s QI {%s} -> %s", whoA, s, supported ? "OK" : "E_NOINTERFACE");
-    else
-        LogRaw("PROBE %s QI %s -> %s", whoA, nm, supported ? "OK" : "E_NOINTERFACE");
+    ReleaseSRWLockExclusive(&lk);
+    LogRaw("PROBE %ls QI {%08lX-%04X-%04X-%02X%02X-%02X%02X%02X%02X%02X%02X} -> %s", who,
+           (unsigned long)iid.Data1, iid.Data2, iid.Data3,
+           iid.Data4[0], iid.Data4[1], iid.Data4[2], iid.Data4[3],
+           iid.Data4[4], iid.Data4[5], iid.Data4[6], iid.Data4[7],
+           supported ? "OK" : "E_NOINTERFACE");
 }
-
-// Overload so plain char* call sites keep working.
-static void LogProbeOnce(const char* who, const GUID& iid, bool supported) {
-    wchar_t w[64];
-    MultiByteToWideChar(CP_UTF8, 0, who, -1, w, 64);
-    LogProbeOnce(w, iid, supported);
-}
-
 // ---------------------------------------------------------------------------
-// SHELVED PAUSED-REFRESH ATTEMPTS (see RefreshIfNeeded)
-
-//
-// The path a player's own frame-step key takes: the graph manager runs the graph,
-// WAITS for exactly one frame to be presented, then pauses again. That wait is the
-// part that matters -- an immediate Run/Pause transition can complete without the
-// source ever handing over a new frame, which is why it showed nothing.
-//
-// Field log (PotPlayer): CanStep 0x00000000, Step 0x00000000, and a frame arrives
-// while paused. The cost is that the video advances by exactly one frame.
-//
-// Declared locally (with its published IID) so the build needs no extra import
-// library.
-// ---------------------------------------------------------------------------
-// ---------------------------------------------------------------------------
-// Refresh hook
-//
-// The panel/tray applies a parameter change through DlssNrApply(), which then tells
-// every live filter instance that an edit happened. On the PLAYER's side this cannot
-// repaint a paused picture (every mechanism was measured; see RefreshIfNeeded()), but
-// it is exactly what the panel's own 对比 (compare) view needs: there the engine
-// re-runs the frame it kept and the panel repaints from a buffer, touching nothing of
-// the player's.
-//
-// The filter class is defined below the UI include, hence a plain callback registry
-// instead of a class reference.
+// Refresh / graph hooks & Studio Compare paired preview ring buffer
 // ---------------------------------------------------------------------------
 typedef void (*DlssNrRefreshFn)(void*, bool committed);
-struct DlssNrRefreshSink {
-    DlssNrRefreshFn fn;
-    void*           ctx;
-};
+struct DlssNrRefreshSink { DlssNrRefreshFn fn; void* ctx; };
 static DlssNrRefreshSink g_refreshSinks[8] = {};
 static CRITICAL_SECTION  g_refreshLock;
-
-// ---- comparison preview buffer (read by the panel's 对比 window) ----------
-//
-// Two packed BGR24, top-down images of the same frame: as the graph delivered it, and
-// as the engine renders it. DirectShow's RGB24 is already B,G,R in memory, so the
-// panel can hand the buffer straight to StretchDIBits. Guarded, because the filter
-// fills it on the player's streaming thread while the panel paints it.
-static CRITICAL_SECTION g_prevCs;
-static bool   g_prevOn = false;      // the compare window is open
-static int    g_prevW = 0, g_prevH = 0;
-static LONG   g_prevSeq = 0;         // bumped whenever the images change
-static size_t g_prevCap = 0;         // bytes per image
-static BYTE*  g_prevBuf = nullptr;   // [0,cap) original, [cap,2*cap) processed
-// The compare view refreshes by re-running the engine on the frame it kept.
-// That frame is kept as BGR24 (the panel wants DIB order), so the refresh makes
-// a round trip BGR24 -> NV12 -> engine -> NV12 -> BGR24, needing its own pair of
-// NV12 buffers (a conversion cannot run in place).
-static BYTE*  g_prevNv12    = nullptr;
-static size_t g_prevNv12Cap = 0;      // bytes per NV12 image
-
-static bool     DlssNrPreviewWant()    { return g_prevOn; }
-static void     DlssNrPreviewSetWant(bool on) { g_prevOn = on; }
-static LONG     DlssNrPreviewSeq()     { return g_prevSeq; }
-static int      DlssNrPreviewW()       { return g_prevW; }
-static int      DlssNrPreviewH()       { return g_prevH; }
-static const BYTE* DlssNrPreviewOrig() { return g_prevBuf; }
-static const BYTE* DlssNrPreviewProc() { return g_prevBuf ? g_prevBuf + g_prevCap : nullptr; }
-static void     DlssNrPreviewLock()    { EnterCriticalSection(&g_prevCs); }
-static void     DlssNrPreviewUnlock()  { LeaveCriticalSection(&g_prevCs); }
-
-// Bumped by the filter after re-rendering the kept frame with new parameters.
-static void DlssNrPreviewTouch() { InterlockedIncrement(&g_prevSeq); }
-
+enum { kGraphActTogglePause = 1, kGraphActStepOne = 2, kGraphActReinfer = 3 };
+typedef void (*DlssNrGraphActFn)(void*, int action);
+struct DlssNrGraphSink { DlssNrGraphActFn fn; void* ctx; };
+static DlssNrGraphSink g_graphSinks[8] = {};
+static void DlssNrAddGraphSink(DlssNrGraphActFn fn, void* ctx) {
+    EnterCriticalSection(&g_refreshLock);
+    for (auto& s : g_graphSinks) if (!s.fn) { s = { fn, ctx }; break; }
+    LeaveCriticalSection(&g_refreshLock);
+}
+static void DlssNrRemoveGraphSink(DlssNrGraphActFn fn, void* ctx) {
+    EnterCriticalSection(&g_refreshLock);
+    for (auto& s : g_graphSinks) if (s.fn == fn && s.ctx == ctx) { s = {}; break; }
+    LeaveCriticalSection(&g_refreshLock);
+}
+static void DlssNrDispatchGraphAction(int action) {
+    DlssNrGraphSink local[8]; int n = 0;
+    EnterCriticalSection(&g_refreshLock);
+    for (const auto& s : g_graphSinks) if (s.fn && n < 8) local[n++] = s;
+    LeaveCriticalSection(&g_refreshLock);
+    for (int i = 0; i < n; ++i) local[i].fn(local[i].ctx, action);
+}
 static void DlssNrAddRefreshSink(DlssNrRefreshFn fn, void* ctx) {
     EnterCriticalSection(&g_refreshLock);
-    bool added = false;
-    for (DlssNrRefreshSink& s : g_refreshSinks) {
-        if (!s.fn) { s.fn = fn; s.ctx = ctx; added = true; break; }
-    }
+    for (auto& s : g_refreshSinks) if (!s.fn) { s = { fn, ctx }; break; }
     LeaveCriticalSection(&g_refreshLock);
-    if (!added) LogRaw("refresh: sink table full, the panel cannot repaint paused frames");
 }
-
 static void DlssNrRemoveRefreshSink(DlssNrRefreshFn fn, void* ctx) {
     EnterCriticalSection(&g_refreshLock);
-    for (DlssNrRefreshSink& s : g_refreshSinks) {
-        if (s.fn == fn && s.ctx == ctx) { s.fn = nullptr; s.ctx = nullptr; break; }
-    }
+    for (auto& s : g_refreshSinks) if (s.fn == fn && s.ctx == ctx) { s = {}; break; }
     LeaveCriticalSection(&g_refreshLock);
 }
-
-// Called by the panel/tray the moment new live options were applied.
 static void DlssNrRefreshSinks(bool committed) {
-    DlssNrRefreshSink local[8];
-    int n = 0;
+    DlssNrRefreshSink local[8]; int n = 0;
     EnterCriticalSection(&g_refreshLock);
-    for (const DlssNrRefreshSink& s : g_refreshSinks) if (s.fn && n < 8) local[n++] = s;
+    for (const auto& s : g_refreshSinks) if (s.fn && n < 8) local[n++] = s;
     LeaveCriticalSection(&g_refreshLock);
     for (int i = 0; i < n; ++i) local[i].fn(local[i].ctx, committed);
 }
-
+static const int kPrevRingMax = 32;
+struct DlssNrPreviewSlot {
+    BYTE* origNv12 = nullptr, * procNv12 = nullptr; size_t nv12Cap = 0;
+    BYTE* origBgr  = nullptr, * procBgr  = nullptr; size_t bgrCap  = 0;
+    bool hasNv12 = false, valid = false, hasPts = false, processed = false, reInferred = false;
+    bool fullRange = false, isP010 = false;
+    int  w = 0, h = 0, colorMatrix = 0, transferFunc = 0;
+    uint64_t frameId = 0; int64_t pts100ns = 0; LONG paramRev = 0;
+};
+static CRITICAL_SECTION  g_prevCs;
+static bool              g_prevOn = false, g_prevFrozen = false, g_prevPlayerPaused = false;
+static int               g_prevW = 0, g_prevH = 0, g_prevRingLimit = 16, g_prevHead = 0, g_prevCount = 0, g_prevViewOffset = -1;
+static LONG              g_prevSeq = 0, g_prevViewSeq = -1;
+static uint64_t          g_prevFrameSeq = 0;
+static DlssNrPreviewSlot g_prevRing[kPrevRingMax];
+static BYTE*             g_prevViewOrig = nullptr, * g_prevViewProc = nullptr;
+static size_t            g_prevViewCap = 0;
+static int               g_prevViewW = 0, g_prevViewH = 0, g_prevViewSlot = -1;
+static void PreviewYuvToBgr24(const BYTE* src, int w, int h, int strideY, int strideUV,
+                              BYTE* dst, bool isP010, int colorMatrix, bool fullRange, int transferFunc);
+static int DlssNrPreviewRingCapFor(int w, int h) {
+    const long long px = (long long)w * h;
+    if (px >= 3840LL * 2000LL) return 8;
+    if (px >= 2560LL * 1400LL) return 14;
+    if (px >= 1920LL * 1000LL) return 24;
+    return kPrevRingMax;
+}
+static int DlssNrPreviewSelectedSlotLocked() {
+    if (g_prevCount <= 0) return -1;
+    const int oldest = (g_prevHead - g_prevCount + g_prevRingLimit) % g_prevRingLimit;
+    const int idx = (g_prevViewOffset < 0 || g_prevViewOffset >= g_prevCount) ? (g_prevCount - 1) : g_prevViewOffset;
+    return (oldest + idx) % g_prevRingLimit;
+}
+static void DlssNrPreviewTouch()         { InterlockedIncrement(&g_prevSeq); }
+static bool DlssNrPreviewWant()          { return g_prevOn; }
+static void DlssNrPreviewSetWant(bool on){ EnterCriticalSection(&g_prevCs); g_prevOn = on; if (!on) { g_prevFrozen = false; g_prevViewOffset = -1; } LeaveCriticalSection(&g_prevCs); DlssNrPreviewTouch(); }
+static LONG DlssNrPreviewSeq()           { return g_prevSeq; }
+static int  DlssNrPreviewW()             { return g_prevW; }
+static int  DlssNrPreviewH()             { return g_prevH; }
+static bool DlssNrPreviewFrozen()        { return g_prevFrozen; }
+static bool DlssNrPreviewPlayerPaused()  { return g_prevPlayerPaused; }
+static void DlssNrPreviewLock()          { EnterCriticalSection(&g_prevCs); }
+static void DlssNrPreviewUnlock()        { LeaveCriticalSection(&g_prevCs); }
+static void DlssNrPreviewSetFrozen(bool freeze) {
+    EnterCriticalSection(&g_prevCs);
+    g_prevFrozen = freeze;
+    if (freeze) { if (g_prevCount > 0 && (g_prevViewOffset < 0 || g_prevViewOffset >= g_prevCount)) g_prevViewOffset = g_prevCount - 1; }
+    else g_prevViewOffset = -1;
+    LeaveCriticalSection(&g_prevCs);
+    DlssNrPreviewTouch();
+}
+static void DlssNrPreviewSelectIndex(int idx) {
+    EnterCriticalSection(&g_prevCs);
+    if (g_prevCount > 0) {
+        g_prevFrozen = true;
+        g_prevViewOffset = idx < 0 ? 0 : (idx >= g_prevCount ? g_prevCount - 1 : idx);
+    }
+    LeaveCriticalSection(&g_prevCs);
+    DlssNrPreviewTouch();
+}
+static bool DlssNrPreviewStepRing(int delta) {
+    bool needLiveStep = false;
+    EnterCriticalSection(&g_prevCs);
+    if (g_prevCount > 0) {
+        const int cur = (g_prevViewOffset < 0 || g_prevViewOffset >= g_prevCount) ? (g_prevCount - 1) : g_prevViewOffset;
+        const int next = cur + delta;
+        if (next >= g_prevCount) { g_prevViewOffset = g_prevCount - 1; needLiveStep = true; }
+        else { g_prevFrozen = true; g_prevViewOffset = next < 0 ? 0 : next; }
+    } else if (delta > 0) needLiveStep = true;
+    LeaveCriticalSection(&g_prevCs);
+    DlssNrPreviewTouch();
+    return needLiveStep;
+}
+static bool DlssNrPreviewEnsureViewLocked(const BYTE** outOrig, const BYTE** outProc, int* outW, int* outH,
+                                          uint64_t* outFrameId, int64_t* outPts, bool* outHasPts,
+                                          bool* outProcessed, bool* outReInferred, LONG* outParamRev,
+                                          int* outRingIdx, int* outRingCount,
+                                          int* outColorMatrix = nullptr, bool* outFullRange = nullptr, int* outTransferFunc = nullptr) {
+    if (outOrig) *outOrig = nullptr; if (outProc) *outProc = nullptr;
+    if (outW) *outW = 0; if (outH) *outH = 0;
+    if (outRingIdx) *outRingIdx = 0; if (outRingCount) *outRingCount = g_prevCount;
+    if (outColorMatrix) *outColorMatrix = 0; if (outFullRange) *outFullRange = false; if (outTransferFunc) *outTransferFunc = 0;
+    const int slotIdx = DlssNrPreviewSelectedSlotLocked();
+    if (slotIdx < 0) return false;
+    const DlssNrPreviewSlot& sl = g_prevRing[slotIdx];
+    if (!sl.valid || sl.w <= 0 || sl.h <= 0) return false;
+    if (outRingIdx) *outRingIdx = (g_prevViewOffset < 0 || g_prevViewOffset >= g_prevCount) ? (g_prevCount - 1) : g_prevViewOffset;
+    if (outFrameId) *outFrameId = sl.frameId; if (outPts) *outPts = sl.pts100ns; if (outHasPts) *outHasPts = sl.hasPts;
+    if (outProcessed) *outProcessed = sl.processed; if (outReInferred) *outReInferred = sl.reInferred;
+    if (outParamRev) *outParamRev = sl.paramRev; if (outW) *outW = sl.w; if (outH) *outH = sl.h;
+    if (outColorMatrix) *outColorMatrix = sl.colorMatrix; if (outFullRange) *outFullRange = sl.fullRange;
+    if (outTransferFunc) *outTransferFunc = sl.transferFunc;
+    if (!sl.hasNv12) { if (outOrig) *outOrig = sl.origBgr; if (outProc) *outProc = sl.procBgr; return sl.origBgr && sl.procBgr; }
+    const size_t bgrNeed = (size_t)sl.w * 3 * (size_t)sl.h;
+    if (g_prevViewCap < bgrNeed) {
+        BYTE* no = (BYTE*)realloc(g_prevViewOrig, bgrNeed), * np = (BYTE*)realloc(g_prevViewProc, bgrNeed);
+        if (no) g_prevViewOrig = no; if (np) g_prevViewProc = np;
+        if (!no || !np) return false;
+        g_prevViewCap = bgrNeed; g_prevViewSeq = -1;
+    }
+    if (g_prevViewSlot != slotIdx || g_prevViewSeq != g_prevSeq || g_prevViewW != sl.w || g_prevViewH != sl.h) {
+        // DWORD-aligned stride (guaranteed >= uvRowBytes for ALL odd/even widths).
+        const int rowStride = dlssnr::StrideOf(sl.w, sl.isP010 ? 2 : 1);
+        PreviewYuvToBgr24(sl.origNv12, sl.w, sl.h, rowStride, rowStride, g_prevViewOrig, sl.isP010, sl.colorMatrix, sl.fullRange, sl.transferFunc);
+        PreviewYuvToBgr24(sl.procNv12, sl.w, sl.h, rowStride, rowStride, g_prevViewProc, sl.isP010, sl.colorMatrix, sl.fullRange, sl.transferFunc);
+        g_prevViewSlot = slotIdx; g_prevViewSeq = g_prevSeq; g_prevViewW = sl.w; g_prevViewH = sl.h;
+    }
+    if (outOrig) *outOrig = g_prevViewOrig; if (outProc) *outProc = g_prevViewProc;
+    return true;
+}
 static void InitModuleDir(HMODULE h) {
     g_hModule = h;
     GetModuleFileNameW(h, g_dir, _countof(g_dir));
-    wchar_t* slash = wcsrchr(g_dir, L'\\');
-    if (slash) *slash = 0;
-    // Tell the engine where nvngx_dlssnr.dll lives before anything is initialised,
-    // so the panel's model row can ask "which networks does this DLL carry?" the
-    // moment it opens -- a property page or a tray menu can be used before a
-    // single frame has been played, and without this the scan would find nothing
-    // and grey out choices that are perfectly available. This only copies a path
-    // (no LoadLibrary), which is what makes it safe under the loader lock.
+    if (wchar_t* slash = wcsrchr(g_dir, L'\\')) *slash = 0;
     dlssnr::SetModuleDir(g_dir);
-    InitializeCriticalSection(&g_logLock);
-    g_logLockInit = true;
-    InitializeCriticalSection(&g_refreshLock);   // refresh sink registry
-    InitializeCriticalSection(&g_prevCs);        // comparison preview buffer
-    // Attach AFTER the log lock exists: OpenShared() logs on failure.
+    if (!g_logLockInit) {
+        InitializeCriticalSection(&g_logLock); g_logLockInit = true;
+        InitializeCriticalSection(&g_refreshLock);
+        InitializeCriticalSection(&g_prevCs);
+    }
     OpenShared();
 }
-
 // ---------------------------------------------------------------------------
-// configuration (dlssnr_dshow.ini next to the DLL; absent file = defaults)
+// configuration (dlssnr_dshow.ini)
 // ---------------------------------------------------------------------------
 struct Config {
-    bool  enabled;
-    // The chain, in the panel's own units. Each layer is a full DLSSNR pass
-    // with its OWN NGX feature and therefore its own temporal history -- see
-    // src\dlssnr_layers.h for why sharing one feature between passes is not an
-    // option, and src\dlssnr_engine.cpp for where the chain is recorded.
-    //
-    // Layer 1 keeps the historical unprefixed ini keys (style, intensity, ...),
-    // so every existing dlssnr_dshow.ini still describes exactly the picture it
-    // used to; layers 2..8 are layer<N>_style and so on.
+    bool enabled = true;
     dlssnr::LayerCfg layers[dlssnr::kMaxLayers];
-    int   layerCount;    // how many of them the chain actually runs (1..8)
-    // Late-frame policy. At 4K60 the engine needs 34 ms for a 16.7 ms budget,
-    // so "process every frame" cannot work: the video branch advances at ~29 fps
-    // while the audio follows the reference clock, and the difference ACCUMULATES
-    // into a growing A/V offset (the picture looks like slow motion). Dropping
-    // the frames that can no longer be delivered on time keeps the offset
-    // constant instead. See ShouldDropLateFrame() in the filter.
-    bool  dropFrames;    // "dropframes": 0 = never drop (old behaviour, drifts)
-    int   maxLagMs;      // "maxlagms":   0 = auto (one frame interval)
-    // Reduced-resolution processing: run the network on a smaller frame and
-    // upscale its output. Buys real speed (4K60: 34.7 ms -> ~12 ms at 50%) and
-    // costs real quality (it is softer, and pre-smoothing the frame before the
-    // network stops it denoising -- see docs\ENGINEERING_NOTES.md section 8), so
-    // it is off by default and lives behind its own switch. procScale is the
-    // slider position and is remembered while the switch is off.
-    bool  procEnabled;   // "procenable"
-    // Extrapolation gain in percent: 100 = off. NOT a layer count -- see the
-    // long note in dlssnr_engine.h. Session-level, like procEnabled.
-    int   extrapPct;     // "extrap"
-    int   procUps;       // "procups": 0 = upsample the result, 1 = the edit
-                         // bilinearly, 2 = the edit with a joint-bilateral filter
-    int   procScale;     // "procscale": 25..100, percent of the video size
-    // Which network inside nvngx_dlssnr.dll to run ("model", 0 = the DLL's own
-    // default). Session-level exactly like procScale -- DLSSNR.Hint.Render.Preset
-    // is a feature-CREATION parameter, so a different value means different
-    // features -- and clamped by dlssnr::ModelClamp(). src\dlssnr_models.h owns
-    // what the values mean; the panel owns the labels.
-    int   model;         // "model"
+    int  layerCount = 1;
+    bool dropFrames = true;
+    int  maxLagMs = 0;
+    bool procEnabled = false;
+    int  extrapPct = 100, procUps = 2, procScale = 50, model = 0, flow = 0, hdrProtect = 90;
 };
-
-// One layer's parameters out of the ini. Layer 1 reads the historical
-// unprefixed keys, every other layer is "layer<N>_<key>" -- that rule lives in
-// dlssnr::LayerKeyName so this reader and the panel's writer cannot drift apart.
-// Defaults come from LayerDefault(), i.e. a missing key means the documented
-// default rather than a zero that would silently change the picture.
-static dlssnr::LayerCfg ReadLayerFromIni(int layer1, const wchar_t* ini) {
-    dlssnr::LayerCfg l = dlssnr::LayerDefault();
-    wchar_t k[64];
-    dlssnr::LayerKeyName(layer1, L"style",         k, _countof(k));
-    l.style        = GetPrivateProfileIntW(L"DLSSNR", k, l.style, ini);
-    dlssnr::LayerKeyName(layer1, L"intensity",     k, _countof(k));
-    l.pctIntensity = GetPrivateProfileIntW(L"DLSSNR", k, l.pctIntensity, ini);
-    dlssnr::LayerKeyName(layer1, L"localtone",     k, _countof(k));
-    l.pctTone      = GetPrivateProfileIntW(L"DLSSNR", k, l.pctTone, ini);
-    dlssnr::LayerKeyName(layer1, L"localstruct",   k, _countof(k));
-    l.pctStruct    = GetPrivateProfileIntW(L"DLSSNR", k, l.pctStruct, ini);
-    dlssnr::LayerKeyName(layer1, L"skinstructure", k, _countof(k));
-    l.pctSkin      = GetPrivateProfileIntW(L"DLSSNR", k, l.pctSkin, ini);
-    dlssnr::LayerKeyName(layer1, L"automask",      k, _countof(k));
-    l.autoMask     = GetPrivateProfileIntW(L"DLSSNR", k, l.autoMask, ini);
-    // 100% = 1.0 is the "full strength" default everywhere. The RANGES are per
-    // parameter because they were measured rather than assumed: DLSSNR.Intensity
-    // saturates at 1.0 (1.0 and 2.0 gave bit-identical frames) so it stops at
-    // 100%, while local tone / local structure keep responding at 2.0 and run to
-    // 200%. LayerClamp() is the one place that knows all of that.
-    return dlssnr::LayerClamp(l);
-}
-
 static Config ReadConfig() {
     Config c;
-    c.enabled     = true;
-    c.layerCount  = 1;
     for (int i = 0; i < dlssnr::kMaxLayers; ++i) c.layers[i] = dlssnr::LayerDefault();
-    c.dropFrames  = true;      // on by default: without it an overloaded engine
-    c.maxLagMs    = 0;         // drifts out of sync instead of dropping frames
-    c.extrapPct   = 100;       // extrapolation is opt-in, and 100 IS off
-    c.procUps     = 2;         // edge-aware edit upsampling (see ENGINEERING_NOTES 12)
-    c.procEnabled = false;     // reduced resolution is opt-in: it trades picture
-    c.procScale   = 50;        // quality for frame rate, and 50% is the point that
-                               // makes 4K60 fit (See ENGINEERING_NOTES 8)
-
-    wchar_t ini[MAX_PATH];
-    _snwprintf_s(ini, _countof(ini), _TRUNCATE, L"%s\\%s", g_dir, kIniName);
+    wchar_t ini[MAX_PATH]; _snwprintf_s(ini, _countof(ini), _TRUNCATE, L"%s\\%s", g_dir, kIniName);
     if (GetFileAttributesW(ini) == INVALID_FILE_ATTRIBUTES) return c;
-
-    c.enabled     = GetPrivateProfileIntW(L"DLSSNR", L"enabled",     1, ini) != 0;
-    // Read the COUNT first: it is what decides how many layer tabs the panel
-    // shows, and out-of-range values are clamped rather than believed. A missing
-    // "layers" key means 1, which is exactly what every pre-layers ini file
-    // describes, so those files keep working unchanged.
-    c.layerCount  = dlssnr::LayerClampCount(
-                        GetPrivateProfileIntW(L"DLSSNR", L"layers", 1, ini));
-    // Every layer is read, not just the first c.layerCount of them: the extra
-    // ones cost 6 profile reads and mean that raising the layer count in the
-    // panel picks up the settings already stored for that layer instead of
-    // silently starting from the defaults.
-    for (int i = 0; i < dlssnr::kMaxLayers; ++i)
-        c.layers[i] = ReadLayerFromIni(i + 1, ini);
-    c.dropFrames  = GetPrivateProfileIntW(L"DLSSNR", L"dropframes", 1, ini) != 0;
-    int iLag      = GetPrivateProfileIntW(L"DLSSNR", L"maxlagms", 0, ini);
-    // 0 = auto (= one frame interval). The cap keeps a hand-edited ini from
-    // telling the policy to accept a multi-second offset.
-    c.maxLagMs    = iLag < 0 ? 0 : (iLag > 500 ? 500 : iLag);
-    c.procEnabled = GetPrivateProfileIntW(L"DLSSNR", L"procenable", 0, ini) != 0;
-    {
-        int iUps = GetPrivateProfileIntW(L"DLSSNR", L"procups", 2, ini);
-        c.procUps = (iUps < 0) ? 0 : (iUps > 2 ? 2 : iUps);
+    auto rInt = [&](const wchar_t* k, int d) { return (int)GetPrivateProfileIntW(L"DLSSNR", k, d, ini); };
+    c.enabled    = rInt(L"enabled", 1) != 0;
+    c.layerCount = dlssnr::LayerClampCount(rInt(L"layers", 1));
+    for (int i = 0; i < dlssnr::kMaxLayers; ++i) {
+        dlssnr::LayerCfg l = dlssnr::LayerDefault();
+        wchar_t k[64];
+        auto rL = [&](const wchar_t* base, int d) { dlssnr::LayerKeyName(i + 1, base, k, _countof(k)); return rInt(k, d); };
+        l.style        = rL(L"style",         l.style);
+        l.pctIntensity = rL(L"intensity",     l.pctIntensity);
+        l.pctTone      = rL(L"localtone",     l.pctTone);
+        l.pctStruct    = rL(L"localstruct",   l.pctStruct);
+        l.pctSkin      = rL(L"skinstructure", l.pctSkin);
+        l.autoMask     = rL(L"automask",      l.autoMask);
+        c.layers[i]    = dlssnr::LayerClamp(l);
     }
-    {
-        int iEx = GetPrivateProfileIntW(L"DLSSNR", L"extrap", 100, ini);
-        // Below 100 the gain would UNDO the network's correction, which is not
-        // what the control says it does. The engine clamps too; this keeps the
-        // ini and the slider in agreement.
-        if (iEx < 100) iEx = 100;
-        if (iEx > 400) iEx = 400;
-        c.extrapPct = iEx;
-    }
-    int iProc     = GetPrivateProfileIntW(L"DLSSNR", L"procscale", 50, ini);
-    c.procScale   = iProc < 25 ? 25 : (iProc > 100 ? 100 : iProc);
-    // Missing "model" means 0 = the DLL's own default, which is what every ini
-    // written before this key existed describes (and on 310.9.16 that default is
-    // the new lighter network, so an old ini keeps the picture it had).
-    c.model       = dlssnr::ModelClamp(GetPrivateProfileIntW(L"DLSSNR", L"model", 0, ini));
+    c.dropFrames  = rInt(L"dropframes", 1) != 0;
+    c.maxLagMs    = dlssnr::LayerClampInt(rInt(L"maxlagms",   0),   0, 500);
+    c.procEnabled = rInt(L"procenable", 0) != 0;
+    c.procUps     = dlssnr::LayerClampInt(rInt(L"procups",    2),   0, 2);
+    c.extrapPct   = dlssnr::LayerClampInt(rInt(L"extrap",   100), 100, 400);
+    c.procScale   = dlssnr::LayerClampInt(rInt(L"procscale", 50),  25, 100);
+    c.model       = dlssnr::ModelClamp(rInt(L"model", 0));
+    c.flow        = dlssnr::LayerClampInt(rInt(L"flow",       0),   0, 2);
+    c.hdrProtect  = dlssnr::LayerClampInt(rInt(L"hdrprotect",90),   0, 100);
     return c;
 }
-
-// High-resolution monotonic milliseconds (used for the per-frame cost EMA).
 static double NowMsLocal() {
-    static LARGE_INTEGER freq{}; static bool init = false;
-    if (!init) { QueryPerformanceFrequency(&freq); init = true; }
-    LARGE_INTEGER c; QueryPerformanceCounter(&c);
+    static LARGE_INTEGER freq{}; if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+    LARGE_INTEGER c{}; QueryPerformanceCounter(&c);
     return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
 }
-
-static float Clamp01(float v) {
-    if (!(v == v)) return 1.0f;          // NaN guard: a bad panel write must not
-    if (v < 0.0f) return 0.0f;           // poison the engine parameters
-    if (v > 1.0f) return 1.0f;
-    return v;
-}
-
-// There used to be a ClampRange() here for skin structure (0..2, matching
-// Magpie's DLSSNR default of 0 = off). Layer ranges now live in exactly one
-// place -- dlssnr::LayerClamp() in src\dlssnr_layers.h -- because with eight
-// independently editable layers, two homes for "what is a legal value" is one
-// too many.
-
-// One frame period, in 100 ns REFERENCE_TIME ticks. Used by the late-frame
-// policy as the yardstick for "this frame has slipped a whole frame behind".
-// AvgTimePerFrame is the honest source when the stream declares one, but it is
-// 0 for VFR and for some decoders' output, so there is a 60 fps fallback and the
-// policy also measures the intervals it actually sees.
-static const REFERENCE_TIME kFallbackFrameInterval = 166667;   // 1/60 s
-
+static float Clamp01(float v) { return (!(v == v)) ? 1.0f : (v < 0.0f ? 0.0f : (v > 1.0f ? 1.0f : v)); }
 static REFERENCE_TIME FrameIntervalOf(const AM_MEDIA_TYPE* pmt) {
     REFERENCE_TIME iv = 0;
     if (pmt && pmt->pbFormat) {
-        if (pmt->formattype == FORMAT_VideoInfo && pmt->cbFormat >= sizeof(VIDEOINFOHEADER))
+        if (pmt->formattype == FORMAT_VideoInfo  && pmt->cbFormat >= sizeof(VIDEOINFOHEADER))
             iv = ((const VIDEOINFOHEADER*)pmt->pbFormat)->AvgTimePerFrame;
         else if (pmt->formattype == FORMAT_VideoInfo2 && pmt->cbFormat >= sizeof(VIDEOINFOHEADER2))
             iv = ((const VIDEOINFOHEADER2*)pmt->pbFormat)->AvgTimePerFrame;
     }
-    // 0 = unknown/VFR; anything under 1 ms (1000 fps) is nonsense, not a stream.
-    if (iv < 10000) iv = kFallbackFrameInterval;
-    return iv;
+    return (iv < 10000) ? dlssnr::DropPolicy::kFallbackIv : iv;
 }
-
 // ---------------------------------------------------------------------------
-// engine: built in (src/dlssnr_engine.cpp)
+// Process-wide engine singleton (NGX core is once-per-process)
 // ---------------------------------------------------------------------------
-// This used to LoadLibrary("dlssnr_host2.dll") -- the engine host published by
-// the separate dlssnr-toolkit repository -- and feed it CPU-converted BGR24.
-// The engine now lives in this DLL and speaks NV12 end to end, so there is
-// nothing to load and no NTSC-era colour conversion on the CPU.
-
 class Engine {
 public:
-    // ---------------------------------------------------------------------
-    // The engine is PROCESS-WIDE, not per filter instance.
-    //
-    // NGX can only be initialised once per process, and the host keeps that
-    // latch inside its own DLL image (the static bool ngxInited in
-    // dlssnr_host2.cpp). A player builds a NEW filter instance for every file
-    // it opens, so the old per-instance engine meant: open another file ->
-    // instance destroyed -> FreeLibrary(host) -> latch lost ->
-    // NVSDK_NGX_D3D12_Init_Ext called a second time in the same process -> NGX
-    // answers 0xBAD00002 (FAIL_PlatformError) -> 3 failed attempts -> permanent
-    // passthrough until the player itself was restarted. One engine per process
-    // is the only arrangement that matches NGX's lifetime rules.
-    //
-    // A resolution change still works: that path calls dlssnr::Init() again,
-    // which reuses the D3D12 device and rebuilds only the NGX feature and the
-    // frame resources (see src/dlssnr_engine.cpp).
-    //
-    // Deliberately leaked: it owns a worker thread whose code lives in this DLL,
-    // so running its destructor while the module is being unloaded would execute
-    // code in a module that is going away.
-    static Engine& Instance() {
-        static Engine* inst = CreatePinned();
-        return *inst;
-    }
-    Engine() : m_ready(false), m_failed(false),
-               m_w(0), m_h(0), m_thread(nullptr),
-               m_evtWake(nullptr), m_quit(false) {
-        // A valid chain before the first filter instance seeds us from the ini:
-        // one layer, the documented defaults. Nothing should read these before
-        // SeedOptionsOnce() runs, but "nothing should" is not a guarantee.
+    static Engine& Instance() { static Engine* inst = CreatePinned(); return *inst; }
+    Engine() {
         for (int i = 0; i < dlssnr::kMaxLayers; ++i) m_layers[i] = dlssnr::LayerDefault();
         InitializeCriticalSection(&m_lock);
+        InitializeCriticalSection(&m_optLock);
+        InitializeCriticalSection(&m_reqLock);
         m_evtWake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        // The worker lives for the whole process, so RequestInit() never has to
-        // create a thread (or take m_lock) while a graph thread waits on it.
-        m_thread = CreateThread(nullptr, 0, &Engine::ThreadProc, this, 0, nullptr);
-        if (!m_thread) LogRaw("engine: CreateThread failed");
+        m_thread  = CreateThread(nullptr, 0, &Engine::ThreadProc, this, 0, nullptr);
     }
-    ~Engine() {
-        m_quit = true;
-        if (m_evtWake) SetEvent(m_evtWake);
-        if (m_thread) { WaitForSingleObject(m_thread, 30000); CloseHandle(m_thread); }
-        if (m_evtWake) CloseHandle(m_evtWake);
-        // The engine is in-process now, but the rule still holds in spirit: the NGX
-    // core outlives every filter instance and must never be torn down, because
-    // re-initialising it in one process is not safe. The original reason:
-    // unloading the host would discard
-        // its "NGX already inited" latch, and the next dlssnr2_init() would call
-        // Init_Ext a second time and fail with 0xBAD00002 -- the exact bug the
-        // process-wide Engine::Instance() above exists to prevent. Process exit
-        // reclaims it, so the payload module simply stays loaded.
-        DeleteCriticalSection(&m_lock);
-    }
-
-    // Called when a new filter instance starts (the player opened another file).
-    // This engine now lives for the whole process, so the give-up latches from
-    // the previous file must be cleared here; otherwise a single transient
-    // failure would disable DLSSNR for every later file in the same process.
-    //
-    // MUST NOT block: a player thread calls this while building a graph, and the
-    // engine thread can hold m_lock across a 1-15 s model load. If the lock is
-    // busy the request is recorded and the worker applies it on its next lap.
     void NewSession() {
         InterlockedExchange(&m_sessionReset, 1);
-        if (TryEnterCriticalSection(&m_lock)) {
-            ApplySessionReset();
-            LeaveCriticalSection(&m_lock);
-        }
+        if (TryEnterCriticalSection(&m_lock)) { ApplySessionReset(); LeaveCriticalSection(&m_lock); }
     }
-
-    // Clears the per-file latches. Call with m_lock held.
-    void ApplySessionReset() {
-        m_gaveUp = false;
-        m_tries = 0;
-        m_tryW = m_tryH = 0;
-    m_tryScale = m_tryModel = -1;
-        m_failed = false;
-    }
-
-    // Kick off (or re-target) a background init. MUST NOT block: this is called
-    // from the player's graph thread (IMediaFilter::Pause during a seek), and
-    // the engine thread holds m_lock across the whole dlssnr2_init() -- the
-    // 1-15 s model load. Taking m_lock here froze PotPlayer for the length of
-    // that load, which the user sees as "not responding" while seeking.
-    void RequestInit(int w, int h) {
-        InterlockedExchange(&m_wantW, (LONG)w);
-        InterlockedExchange(&m_wantH, (LONG)h);
-        InterlockedExchange(&m_wantScale, (LONG)ProcScalePct());
-        InterlockedExchange(&m_wantModel, (LONG)ModelPct());
+    void ApplySessionReset() { m_latch.Reset(); m_failed = false; }
+    void RequestInit(int w, int h, int want10Bit = -1) {
+        EnterCriticalSection(&m_reqLock);
+        m_wantW = (LONG)w; m_wantH = (LONG)h;
+        m_wantScale = (LONG)ProcScalePct(); m_wantModel = (LONG)m_optModel;
+        if (want10Bit >= 0) m_want10Bit = (LONG)(want10Bit ? 1 : 0);
+        LeaveCriticalSection(&m_reqLock);
         if (m_evtWake) SetEvent(m_evtWake);
     }
-
-    bool Ready()      { return m_ready; }
-    bool Failed()     { return m_failed; }
-    int  Width()      { return m_w; }
-    int  Height()     { return m_h; }
-    bool GaveUp()     { return m_gaveUp; }
-    float LastProcessMs() { return (float)m_lastProcessMs; }
-    // Bumped on every live option change. The filter polls this so a panel edit
-    // made while the graph is paused (no frames flowing) can still be applied to
-    // the cached frame and re-delivered.
-    LONG ParameterRevision() { return m_paramRev; }
-
-    // Current requested options -- read by the settings window and the tray
-    // menu so they open showing the live state rather than the ini defaults.
-    bool  OptEnabled()   { return m_optEnabled; }
-    bool  OptSeeded()    { return m_seeded; }
-
-    // ---- late-frame policy ----
-    // A playback behaviour, not an NGX parameter: it never goes into
-    // dlssnr::Options and never gets pushed to the network. It lives here (rather
-    // than in Config) because this object, not the ini snapshot, is what the
-    // control panel and the tray menu can change while a file is playing.
-    bool  OptDropFrames() { return m_optDropFrames; }
-    int   OptMaxLagMs()   { return m_optMaxLagMs; }
-    void  SetDropFrames(bool on) { m_optDropFrames = on; }
-
-    // ---- reduced-resolution processing ----
-    // Also not an NGX parameter: it changes the SIZE of the NGX feature, so
-    // switching it means re-creating the session (fast -- the model stays loaded;
-    // measured ~0.2 s). ProcScalePct() is what the engine was asked for
-    // (effective: 100 while the switch is off), Applied* is what it ended up
-    // with, which can differ when the reduced size is not usable.
-    bool  OptProcEnabled() { return m_optProcEnabled; }
-    int   OptExtrap()      { return m_extrapPct; }           // 100 = off
-    int   OptProcScale()   { return m_optProcScale; }        // slider position
-    int   ProcScalePct()   { return m_optProcEnabled ? m_optProcScale : 100; }
-    int   Scale()          { return m_scale; }               // session was built for
-    int   AppliedScale()   { return m_appliedScale; }
-    int   AppliedW()       { return dlssnr::ProcWidth(); }
-    int   AppliedH()       { return dlssnr::ProcHeight(); }
-
+    bool   Ready() const           { return m_ready; }
+    bool   Is10Bit() const         { return m_is10Bit; }
+    bool   Failed() const          { return m_failed; }
+    int    Width() const           { return m_w; }
+    int    Height() const          { return m_h; }
+    bool   GaveUp() const          { return m_latch.gaveUp; }
+    float  LastProcessMs() const   { return (float)m_lastProcessMs; }
+    void   RecordProcessMs(double dt) { if (dt > 0.0 && dt < 1000.0) m_lastProcessMs = (m_lastProcessMs <= 0.0) ? dt : (m_lastProcessMs * 0.9 + dt * 0.1); }
+    double FrameIntervalMs() const { return m_frameIntervalMs; }
+    void   SetFrameIntervalMs(double ms) { m_frameIntervalMs = (ms > 0.0 && ms < 1000.0) ? ms : 0.0; }
+    LONG   ParameterRevision() const { return m_paramRev; }
+    bool OptEnabled() const     { return m_optEnabled; }
+    bool OptDropFrames() const  { return m_optDropFrames; }
+    int  OptMaxLagMs() const    { return m_optMaxLagMs; }
+    void SetDropFrames(bool on) { m_optDropFrames = on; }
+    bool OptProcEnabled() const { return m_optProcEnabled; }
+    int  OptExtrap() const      { return m_extrapPct; }
+    int  OptProcScale() const   { return m_optProcScale; }
+    int  ProcScalePct() const   { return m_optProcEnabled ? m_optProcScale : 100; }
+    int  Scale() const          { return m_scale; }
+    int  AppliedScale() const   { return m_appliedScale; }
+    int  AppliedW() const       { return dlssnr::ProcWidth(); }
+    int  AppliedH() const       { return dlssnr::ProcHeight(); }
+    int  OptFlow() const        { return m_flowMode; }
+    int  OptProcUps() const     { return m_procUps; }
+    int  OptHdrProtect() const  { return m_hdrProtect; }
+    int  OptModel() const       { return m_optModel; }
+    int  AppliedModel() const   { return m_appliedModel; }
+    bool ModelFellBack() const  { return m_modelFellBack; }
+    int  ColorMatrix() const    { return m_colorMatrix; }
+    bool ColorFullRange() const { return m_colorFullRange; }
+    bool ColorExplicit() const  { return m_colorExplicit; }
+    int  TransferFunc() const   { return m_transferFunc; }
+    float HdrPeakNits() const   { return m_hdrPeakNits; }
+    static const wchar_t* ColorMatrixNameW(int m) { return m == dlssnr::kColorBt601 ? L"BT.601" : (m == dlssnr::kColorBt2020 ? L"BT.2020" : L"BT.709"); }
+    static const char*    ColorMatrixNameA(int m) { return m == dlssnr::kColorBt601 ? "BT.601"  : (m == dlssnr::kColorBt2020 ? "BT.2020"  : "BT.709"); }
+    static const wchar_t* TransferNameW(int tf)   { return tf == dlssnr::kTransferPq ? L"PQ HDR10" : (tf == dlssnr::kTransferHlg ? L"HLG HDR" : L"SDR"); }
+    static const char*    TransferNameA(int tf)   { return tf == dlssnr::kTransferPq ? "PQ HDR10"  : (tf == dlssnr::kTransferHlg ? "HLG HDR"  : "SDR"); }
     void SetProcScale(bool enabled, int pct) {
-        if (pct < 25)   pct = 25;
-        if (pct > 100)  pct = 100;
-        const int before = ProcScalePct();
-        m_optProcEnabled = enabled;
-        m_optProcScale   = pct;
-        if (ProcScalePct() == before) return;      // nothing to rebuild
-        // Re-creating the session needs the video geometry, which only the
-        // worker's pending request knows; RequestInit() picks it up from there.
-        RequestInit((int)m_w, (int)m_h);
+        pct = dlssnr::LayerClampInt(pct, 25, 100);
+        EnterCriticalSection(&m_optLock);
+        const int before = m_optProcEnabled ? m_optProcScale : 100;
+        m_optProcEnabled = enabled; m_optProcScale = pct;
+        const bool changed = ((m_optProcEnabled ? m_optProcScale : 100) != before);
+        LeaveCriticalSection(&m_optLock);
+        if (changed) RequestInit((int)m_w, (int)m_h);
     }
-
-    // Extrapolation gain. Deliberately NOT like SetProcScale above: the gain is
-    // read per frame in the two colour-conversion shaders, so nothing is rebuilt
-    // and the picture changes on the next frame. 100 = off, and off is
-    // bit-identical to the build before this feature existed.
-    // Upsampling mode for the reduced-resolution path. The shaders branch on a
-    // constant, so like SetExtrap this needs no session rebuild.
-    int   OptProcUps() { return m_procUps; }
-    void  SetProcUps(int mode) {
-        if (mode < 0) mode = 0;
-        if (mode > 2) mode = 2;
-        m_procUps = mode;
-        // Logged because "the mode stopped switching" can be a click that never
-        // arrived, a push made while the engine was rebuilding, or a push that
-        // arrived and was then overwritten -- and those need different fixes.
-        LogRaw("engine: SetProcUps(%d), ready=%d scale=%d applied=%d",
-               mode, m_ready ? 1 : 0, m_scale, m_appliedScale);
-        PushOptions(true);
+    void SetColorSpace(int matrix, bool fullRange, int tf, float peakNits, bool isExplicit) {
+        matrix = (matrix < 0 || matrix > 2) ? 0 : matrix;
+        tf     = (tf < 0 || tf > 2) ? 0 : tf;
+        peakNits = peakNits < 200.0f ? 200.0f : (peakNits > 10000.0f ? 10000.0f : peakNits);
+        EnterCriticalSection(&m_optLock);
+        const bool changed = (m_colorMatrix != matrix || m_colorFullRange != fullRange ||
+                              m_transferFunc != tf || m_hdrPeakNits != peakNits || m_colorExplicit != isExplicit);
+        m_colorMatrix = matrix; m_colorFullRange = fullRange; m_transferFunc = tf;
+        m_hdrPeakNits = peakNits; m_colorExplicit = isExplicit;
+        LeaveCriticalSection(&m_optLock);
+        if (changed) PushOptions();
     }
-
-    void SetExtrap(int pct) {
-        if (pct < 100) pct = 100;
-        if (pct > 400) pct = 400;
-        m_extrapPct = pct;
-        PushOptions(true);
+    void UpdateHdrFromSideData(float peakNits) {
+        peakNits = (peakNits < 200.0f) ? 1000.0f : (peakNits > 10000.0f ? 10000.0f : peakNits);
+        EnterCriticalSection(&m_optLock);
+        const bool changed = (m_transferFunc == dlssnr::kTransferSdr) || (fabsf(m_hdrPeakNits - peakNits) > 1.0f) || !m_colorExplicit;
+        if (m_transferFunc == dlssnr::kTransferSdr) m_transferFunc = dlssnr::kTransferPq;
+        m_hdrPeakNits = peakNits; m_colorExplicit = true;
+        LeaveCriticalSection(&m_optLock);
+        if (changed) { LogRaw("hdr: side-data -> %s %.0f nits", TransferNameA(m_transferFunc), peakNits); PushOptions(); }
     }
-
-    // ---- which network inside nvngx_dlssnr.dll to run ----------------------
-    // Same shape as the reduced-resolution switch above, and for the same reason:
-    // DLSSNR.Hint.Render.Preset is a feature-CREATION parameter, so a different
-    // value means different features and the session has to be rebuilt. The
-    // rebuild runs on the worker (RequestInit), which is what keeps a switch from
-    // blocking the player's streaming thread for the length of a model load.
-    //
-    // ModelPct() is what the session should be built for; Model() is what it WAS
-    // built for, and AppliedModel() is what the engine ended up using -- the two
-    // differ only when the DLL refused the preset and the engine fell back.
-    int   OptModel()     { return m_optModel; }
-    int   ModelPct()     { return m_optModel; }
-    int   Model()        { return m_model; }
-    int   AppliedModel() { return m_appliedModel; }
-    bool  ModelFellBack(){ return m_modelFellBack; }
-
+    void SetFlow(int mode)       { SetIntOpt(m_flowMode,   dlssnr::LayerClampInt(mode, 0, 2)); }
+    void SetProcUps(int mode)    { SetIntOpt(m_procUps,    dlssnr::LayerClampInt(mode, 0, 2)); }
+    void SetExtrap(int pct)      { SetIntOpt(m_extrapPct,  dlssnr::LayerClampInt(pct, 100, 400)); }
+    void SetHdrProtect(int pct)  { SetIntOpt(m_hdrProtect, dlssnr::LayerClampInt(pct, 0, 100)); }
+    void SetEnabled(bool en)     { EnterCriticalSection(&m_optLock); m_optEnabled = en; LeaveCriticalSection(&m_optLock); InterlockedIncrement(&m_paramRev); }
     void SetModel(int preset) {
         preset = dlssnr::ModelClamp(preset);
-        if (preset == m_optModel) return;          // nothing to rebuild
+        EnterCriticalSection(&m_optLock);
+        const bool changed = (preset != m_optModel);
         m_optModel = preset;
-        RequestInit((int)m_w, (int)m_h);
+        LeaveCriticalSection(&m_optLock);
+        if (changed) RequestInit((int)m_w, (int)m_h);
     }
-
-    // The ini is only the STARTING point. Because this engine lives for the
-    // whole process, re-reading the ini on every new filter instance would
-    // revert a change the user just made in the control panel, so seed once.
-    //
-    // The layer array lives HERE, not in the per-instance Config, for the same
-    // reason: a player builds one filter instance per file, and "2 layers, the
-    // second one softer" is a setting the user expects to survive opening the
-    // next file in the same session.
     void SeedOptionsOnce(const Config& c) {
-        EnterCriticalSection(&m_lock);
-        bool first = !m_seeded;
-        m_seeded = true;
-        LeaveCriticalSection(&m_lock);
-        if (!first) return;
-        m_layerCount = dlssnr::LayerClampCount(c.layerCount);
-        for (int i = 0; i < dlssnr::kMaxLayers; ++i)
-            m_layers[i] = dlssnr::LayerClamp(c.layers[i]);
-        m_selLayer = 0;
-        m_optEnabled     = c.enabled;
-        m_optDropFrames  = c.dropFrames;
-        m_optMaxLagMs    = c.maxLagMs;
-        m_optProcEnabled = c.procEnabled;
-        if (c.procScale >= 25 && c.procScale <= 100) m_optProcScale = c.procScale;
-        m_extrapPct = (c.extrapPct < 100) ? 100 : (c.extrapPct > 400 ? 400 : c.extrapPct);
-        m_procUps   = (c.procUps < 0) ? 0 : (c.procUps > 2 ? 2 : c.procUps);
-        m_optModel = dlssnr::ModelClamp(c.model);
-        PushOptions(true);
+        EnterCriticalSection(&m_optLock);
+        const bool first = !m_seeded;
+        if (first) {
+            m_seeded = true;
+            m_layerCount = dlssnr::LayerClampCount(c.layerCount);
+            for (int i = 0; i < dlssnr::kMaxLayers; ++i) m_layers[i] = dlssnr::LayerClamp(c.layers[i]);
+            m_selLayer = 0; m_optEnabled = c.enabled; m_optDropFrames = c.dropFrames; m_optMaxLagMs = c.maxLagMs;
+            m_optProcEnabled = c.procEnabled; m_optProcScale = dlssnr::LayerClampInt(c.procScale, 25, 100);
+            m_extrapPct = dlssnr::LayerClampInt(c.extrapPct, 100, 400);
+            m_procUps   = dlssnr::LayerClampInt(c.procUps, 0, 2);
+            m_flowMode  = dlssnr::LayerClampInt(c.flow, 0, 2);
+            m_hdrProtect = dlssnr::LayerClampInt(c.hdrProtect, 0, 100);
+            m_optModel  = dlssnr::ModelClamp(c.model);
+        }
+        LeaveCriticalSection(&m_optLock);
+        if (first) PushOptions();
     }
-
-    // ---- the chain, as the panel and the tray see it ---------------------
-    // The UI edits ONE layer at a time (the "current" layer); these accessors
-    // are how it asks which one that is and what is in it.
-    int OptLayerCount() { return m_layerCount; }
-    int OptSelLayer()   { return m_selLayer; }
+    int OptLayerCount() { EnterCriticalSection(&m_optLock); int n = m_layerCount; LeaveCriticalSection(&m_optLock); return n; }
+    int OptSelLayer()   { EnterCriticalSection(&m_optLock); int s = m_selLayer;   LeaveCriticalSection(&m_optLock); return s; }
     dlssnr::LayerCfg OptLayer(int i) {
-        if (i < 0) i = 0;
-        if (i >= dlssnr::kMaxLayers) i = dlssnr::kMaxLayers - 1;
-        return m_layers[i];
+        i = dlssnr::LayerClampInt(i, 0, dlssnr::kMaxLayers - 1);
+        EnterCriticalSection(&m_optLock); auto l = m_layers[i]; LeaveCriticalSection(&m_optLock); return l;
     }
-    dlssnr::LayerCfg OptSel() { return OptLayer(m_selLayer); }
-
+    dlssnr::LayerCfg OptSel() { EnterCriticalSection(&m_optLock); auto l = m_layers[m_selLayer]; LeaveCriticalSection(&m_optLock); return l; }
     void SetSelLayer(int i) {
-        const int n = dlssnr::LayerClampCount(m_layerCount);
-        if (i < 0) i = 0;
-        if (i > n - 1) i = n - 1;
-        m_selLayer = i;
+        EnterCriticalSection(&m_optLock);
+        m_selLayer = dlssnr::LayerClampInt(i, 0, dlssnr::LayerClampCount(m_layerCount) - 1);
+        LeaveCriticalSection(&m_optLock);
     }
-
-    // Grow or shrink the chain.
-    //
-    // Growing COPIES the current last layer into every new slot: the common
-    // intent of "give me one more pass" is "do that again, a bit softer", not
-    // "start from the defaults and lose the look I just dialled in". Shrinking
-    // keeps every layer's settings, so 3 -> 2 -> 3 does not lose layer 3.
-    //
-    // Either way this only records the new count: the extra NGX features are
-    // created lazily on the next frame (dlssnr::SetOptions documents why
-    // creation cannot happen here -- it needs the queue and a command list, and
-    // this runs on the panel's thread).
     void SetLayerCount(int n) {
         n = dlssnr::LayerClampCount(n);
-        if (n == m_layerCount) return;
-        if (n > m_layerCount) {
-            const dlssnr::LayerCfg last = m_layers[m_layerCount - 1];
-            for (int i = m_layerCount; i < n; ++i) m_layers[i] = last;
+        EnterCriticalSection(&m_optLock);
+        const bool ch = (n != m_layerCount);
+        if (ch) {
+            if (n > m_layerCount) for (int i = m_layerCount; i < n; ++i) m_layers[i] = m_layers[m_layerCount - 1];
+            m_layerCount = n;
+            if (m_selLayer > n - 1) m_selLayer = n - 1;
         }
-        m_layerCount = n;
-        if (m_selLayer > n - 1) m_selLayer = n - 1;
-        PushOptions(true);
+        LeaveCriticalSection(&m_optLock);
+        if (ch) PushOptions();
     }
-
-    // Live edit of one layer. Reaches the network on the next frame.
-    void SetLayer(int i, const dlssnr::LayerCfg& l) {
-        if (i < 0 || i >= dlssnr::kMaxLayers) return;
-        m_layers[i] = dlssnr::LayerClamp(l);
-        PushOptions(true);
+    void SetSel(const dlssnr::LayerCfg& l) {
+        EnterCriticalSection(&m_optLock); m_layers[m_selLayer] = dlssnr::LayerClamp(l); LeaveCriticalSection(&m_optLock); PushOptions();
     }
-    void SetSel(const dlssnr::LayerCfg& l) { SetLayer(m_selLayer, l); }
-
-    // ---- selected-layer shims -------------------------------------------
-    // The panel and the tray edit one layer at a time, and these are what they
-    // use to read it, so "intensity" keeps meaning "the intensity the user is
-    // looking at" without every call site having to learn about layers. Floats
-    // in the engine's own units (1.0 == 100%).
     int   OptStyle()     { return OptSel().style; }
     float OptIntensity() { return OptSel().pctIntensity / 100.0f; }
     float OptTone()      { return OptSel().pctTone / 100.0f; }
     float OptStruct()    { return OptSel().pctStruct / 100.0f; }
     float OptSkin()      { return OptSel().pctSkin / 100.0f; }
     bool  OptAutoMask()  { return OptSel().autoMask != 0; }
-
-    // Apply a parameter edit to the layer currently being edited. The signature
-    // is kept from the single-layer days so every existing call site (the
-    // panel's DlssNrApply, the tray's preset menus) keeps working; the values
-    // arrive in the panel's units and are converted exactly once, here.
-    // Safe before the engine is ready: the values are cached and re-pushed by
-    // DoInit(), so an edit made while the model loads still takes effect.
-    void SetOptions(bool enabled, int style, float intensity, float tone,
-                    float strct, float skin, bool autoMask) {
+    void SetOptions(bool enabled, int style, float intensity, float tone, float strct, float skin, bool autoMask) {
+        EnterCriticalSection(&m_optLock);
         dlssnr::LayerCfg l = m_layers[m_selLayer];
-        l.style        = style;
-        l.pctIntensity = (int)(intensity * 100.0f + 0.5f);
-        l.pctTone      = (int)(tone * 100.0f + 0.5f);
-        l.pctStruct    = (int)(strct * 100.0f + 0.5f);
-        l.pctSkin      = (int)(skin * 100.0f + 0.5f);
-        l.autoMask     = autoMask ? 1 : 0;
-        // Defensive: a stale ini or a hand-edited config must not push an
-        // out-of-range value into the NGX parameter block. LayerClamp() owns
-        // the ranges (see dlssnr_layers.h).
+        l.style = style; l.pctIntensity = (int)(intensity * 100.0f + 0.5f);
+        l.pctTone = (int)(tone * 100.0f + 0.5f); l.pctStruct = (int)(strct * 100.0f + 0.5f);
+        l.pctSkin = (int)(skin * 100.0f + 0.5f); l.autoMask = autoMask ? 1 : 0;
         m_layers[m_selLayer] = dlssnr::LayerClamp(l);
         m_optEnabled = enabled;
-        PushOptions(true);
+        LeaveCriticalSection(&m_optLock);
+        PushOptions();
     }
-
-    // The whole chain, in the engine's units.
-    dlssnr::Options Opts() const {
-        dlssnr::Options o;
-        const int n = dlssnr::LayerClampCount(m_layerCount);
-        o.layerCount = n;
-        for (int i = 0; i < n; ++i) {
-            const dlssnr::LayerCfg& l = m_layers[i];
-            dlssnr::LayerOptions& d = o.layers[i];
-            d.style        = l.style;
-            d.intensity    = l.pctIntensity / 100.0f;
-            d.localTone    = l.pctTone / 100.0f;
-            d.localStruct  = l.pctStruct / 100.0f;
-            d.skinStruct   = l.pctSkin / 100.0f;
-            d.autoMask     = l.autoMask ? 1 : 0;
-            d.uiCorrection = 0;
+    // Synchronous path (used while paused / preview rebuild).
+    bool ProcessYuv(const BYTE* inY, int inYStride, const BYTE* inUV, int inUVStride,
+                    BYTE* outY, int outYStride, BYTE* outUV, int outUVStride,
+                    int w, int h, bool reset, bool isP010) {
+        if (!m_ready || m_w != w || m_h != h || m_is10Bit != isP010) return false;
+        if (!TryEnterCriticalSection(&m_lock)) return false;
+        const double t0 = NowMsLocal();
+        bool ok = false;
+        if (m_ready && m_w == w && m_h == h && m_is10Bit == isP010) {
+            ok = isP010 ? dlssnr::ProcessP010(inY, inYStride, inUV, inUVStride, outY, outYStride, outUV, outUVStride, reset)
+                        : dlssnr::ProcessNv12(inY, inYStride, inUV, inUVStride, outY, outYStride, outUV, outUVStride, reset);
         }
-        // Global, not per layer: one extrapolation over the whole chain.
-        o.extrapPct = m_extrapPct;
-        o.procUps   = m_procUps;
+        LeaveCriticalSection(&m_lock);
+        if (ok) RecordProcessMs(NowMsLocal() - t0);
+        return ok;
+    }
+    // Async non-blocking submit: returns slot [0..kPipeSlots-1] or -1 (init in progress / mismatch).
+    int SubmitYuv(const BYTE* inY, int inYStride, const BYTE* inUV, int inUVStride,
+                  int w, int h, bool reset, bool isP010) {
+        if (!m_ready || m_w != w || m_h != h || m_is10Bit != isP010) return -1;
+        if (!TryEnterCriticalSection(&m_lock)) return -1;
+        int slot = -1;
+        if (m_ready && m_w == w && m_h == h && m_is10Bit == isP010)
+            slot = dlssnr::SubmitFrame(inY, inYStride, inUV, inUVStride, reset, isP010);
+        LeaveCriticalSection(&m_lock);
+        return slot;
+    }
+    // Zero-copy D3D11<->D3D12 shared-RGBA submit (non-blocking).
+    // Returns 1 if GPU work queued, 0 if initializing/disabled/mismatch, -1 on error.
+    int ProcessShared(HANDLE hInTex, HANDLE hOutTex, int inFmt, int outFmt,
+                      int w, int h, uint64_t waitVal, uint64_t sigVal, bool reset) {
+        if (!m_optEnabled || !m_ready || m_w != w || m_h != h) return 0;
+        if (!TryEnterCriticalSection(&m_lock)) return 0;
+        int rc = 0;
+        if (m_optEnabled && m_ready && m_w == w && m_h == h)
+            rc = dlssnr::ProcessSharedRgba(hInTex, hOutTex, inFmt, outFmt, w, h, waitVal, sigVal, reset) ? 1 : -1;
+        LeaveCriticalSection(&m_lock);
+        if (rc == 1) {
+            const double hw = dlssnr::LastGpuMs();
+            if (hw > 0.0) RecordProcessMs(hw);
+        }
+        return rc;
+    }
+    void LockEngine()   { EnterCriticalSection(&m_lock); }
+    void UnlockEngine() { LeaveCriticalSection(&m_lock); }
+private:
+    void SetIntOpt(int& field, int v) {
+        EnterCriticalSection(&m_optLock);
+        const bool ch = (field != v);
+        field = v;
+        LeaveCriticalSection(&m_optLock);
+        if (ch) PushOptions();
+    }
+    dlssnr::Options OptsLocked() const {
+        dlssnr::Options o;
+        o.layerCount = dlssnr::LayerClampCount(m_layerCount);
+        for (int i = 0; i < o.layerCount; ++i) {
+            const auto& l = m_layers[i];
+            o.layers[i] = { l.style, l.pctIntensity / 100.0f, l.pctTone / 100.0f,
+                            l.pctStruct / 100.0f, l.pctSkin / 100.0f, l.autoMask ? 1 : 0, 0 };
+        }
+        o.extrapPct = m_extrapPct; o.procUps = m_procUps; o.flowMode = m_flowMode;
+        o.colorMatrix = m_colorMatrix; o.fullRange = m_colorFullRange;
+        o.transferFunc = m_transferFunc; o.hdrPeakNits = m_hdrPeakNits; o.hdrProtectPct = m_hdrProtect;
         return o;
     }
-
-    // Returns true and fills dst, or false to tell the caller to pass through.
-    // MUST NOT block on the init lock: the worker holds it for the whole ~13 s
-    // model load, and this runs on the player's streaming thread. If an init is
-    // in flight we simply pass this frame through (TryEnterCriticalSection).
-    // One NV12 frame in, one NV12 frame out. The colour conversion and the
-    // neural pass both run on the GPU; all the CPU does is copy two planes.
-    bool ProcessNv12(const BYTE* inY, int inYStride, const BYTE* inUV, int inUVStride,
-                     BYTE* outY, int outYStride, BYTE* outUV, int outUVStride,
-                     int w, int h, bool reset) {
-        // Load the size fields once into locals; they are written under the lock
-        // by the worker, so reading them twice could see torn values.
-        const int readyW = m_w, readyH = m_h;
-        if (!m_ready || readyW != w || readyH != h) return false;
-        if (!TryEnterCriticalSection(&m_lock)) return false;   // init in progress
-        // Re-check under the lock: m_ready may have flipped since the cheap test.
-        double t0 = NowMsLocal();
-        bool ok = false;
-        if (m_ready && m_w == w && m_h == h) {
-            ok = dlssnr::ProcessNv12(inY, inYStride, inUV, inUVStride,
-                                     outY, outYStride, outUV, outUVStride, reset);
-        }
-        LeaveCriticalSection(&m_lock);
-        if (!ok) { LogRaw("engine: process failed %dx%d -> passthrough", w, h); return false; }
-        // EMA keeps the reported cost readable while still reacting to changes.
-        const double dt = NowMsLocal() - t0;
-        m_lastProcessMs = (m_lastProcessMs <= 0.0) ? dt : (m_lastProcessMs * 0.9 + dt * 0.1);
-        return true;
-    }
-
-private:
-    // Publish the current settings to the engine, and remember that an edit
-    // happened before the model finished loading so DoInit() re-applies it
-    // instead of letting the ini snapshot overwrite it.
-    // Called from the panel's thread and the filter's streaming thread, so it
-    // takes m_lock: dlssnr::SetOptions() writes the shared parameter block that
-    // ProcessNv12 reads.
-    void PushOptions(bool markDirty) {
+    // dlssnr::SetOptions has its own SRWLock, so PushOptions NEVER needs m_lock and never stalls UI!
+    void PushOptions() {
         InterlockedIncrement(&m_paramRev);
-        if (markDirty) m_optDirty = true;
-        if (!m_ready) {
-            // Silence here is what made the rebuild case invisible: a push that
-            // lands while the engine is rebuilding is dropped on the floor, and
-            // only the next DoInit re-sends it.
-            LogRaw("engine: push skipped (not ready), procups=%d extrap=%d",
-                   m_procUps, m_extrapPct);
-            return;
-        }
-        EnterCriticalSection(&m_lock);
-        dlssnr::SetOptions(Opts());
-        LeaveCriticalSection(&m_lock);
-        m_optDirty = false;
+        EnterCriticalSection(&m_optLock);
+        const dlssnr::Options snap = OptsLocked();
+        LeaveCriticalSection(&m_optLock);
+        dlssnr::SetOptions(snap);
     }
-
     static DWORD WINAPI ThreadProc(LPVOID self) { ((Engine*)self)->Run(); return 0; }
-
-    // Pin this DLL for the rest of the process before creating the singleton.
-    // The engine outlives every filter instance and owns a thread that runs
-    // inside this module, so the module must never be unloaded while it lives.
     static Engine* CreatePinned() {
         HMODULE self = nullptr;
-        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN |
-                           GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                            (LPCWSTR)&Engine::CreatePinned, &self);
         return new Engine();
     }
-
-
     void Run() {
         for (;;) {
             if (m_quit) return;
-            int w, h, scale, model;
             EnterCriticalSection(&m_lock);
             if (InterlockedExchange(&m_sessionReset, 0)) ApplySessionReset();
-            w = (int)m_wantW; h = (int)m_wantH; scale = (int)m_wantScale;
-            model = (int)m_wantModel;
-            // The model is part of the session identity exactly like the geometry
-            // and the scale: it is a feature-creation parameter, so a session
-            // built for another network cannot be reused.
-            bool needInit = (w > 0 && h > 0) &&
-                            !(m_ready && m_w == w && m_h == h && m_scale == scale &&
-                              m_model == model);
+            EnterCriticalSection(&m_reqLock);
+            const int w = (int)m_wantW, h = (int)m_wantH, scale = (int)m_wantScale,
+                      model = (int)m_wantModel, want10 = (int)m_want10Bit;
+            LeaveCriticalSection(&m_reqLock);
+            const bool needInit = (w > 0 && h > 0) &&
+                !(m_ready && m_w == w && m_h == h && m_scale == scale &&
+                  m_model == model && (m_is10Bit ? 1 : 0) == want10);
             LeaveCriticalSection(&m_lock);
-
             if (needInit) {
-                // A failed init must NOT be retried in a hot loop: the old code
-                // spun here thousands of times a second, pegging a core and
-                // flooding the log. After kMaxTries FAILURES for one session
-                // identity, stop until that identity changes or another file is
-                // opened (Engine::NewSession clears the latch).
-                if (m_tryW == w && m_tryH == h && m_tryScale == scale &&
-                    m_tryModel == model && m_tries >= kMaxTries) {
-                    if (!m_gaveUp) {
-                        m_gaveUp = true;
-                        LogRaw("engine: giving up on %dx%d after %d attempts "
-                               "(engine init keeps failing - DLSSNR stays in "
-                               "passthrough; see the host engine log lines above)",
-                               w, h, m_tries);
-                    }
+                const bool wasGaveUp = m_latch.gaveUp;
+                if (!m_latch.BeginAttempt(w, h, scale, model, want10)) {
+                    if (!wasGaveUp) LogRaw("engine: giving up on %dx%d (10bit=%d) after %d failed attempts", w, h, want10, m_latch.tries);
                     WaitForSingleObject(m_evtWake, 500);
                     continue;
                 }
-                if (m_tryW != w || m_tryH != h || m_tryScale != scale || m_tryModel != model) {
-                    m_tryW = w; m_tryH = h; m_tryScale = scale; m_tryModel = model;
-                    m_tries = 0; m_gaveUp = false;
-                }
-                DoInit(w, h);
-                // Count FAILURES, never attempts. The old code incremented before
-                // every init and reset only when the geometry changed -- and the
-                // geometry of a playing file never changes, so three SUCCESSFUL
-                // rebuilds (which is exactly what flipping the resolution switch
-                // does) tripped "giving up" and froze the session until the file
-                // was reopened. That is the reported "cannot switch after one
-                // off/on": the fourth request was refused outright.
-                if (m_ready) m_tries = 0;
-                else         ++m_tries;
-                // breathe between attempts so a persistent failure stays cheap
+                DoInit(w, h, scale, model, want10 != 0);
+                m_latch.RecordResult(m_ready);
                 if (!m_ready) Sleep(250);
             } else {
                 WaitForSingleObject(m_evtWake, 200);
             }
         }
     }
-
-    void DoInit(int w, int h) {
+    void DoInit(int w, int h, int wantScale, int wantModel, bool want10Bit) {
         EnterCriticalSection(&m_lock);
         m_ready = false;
         LeaveCriticalSection(&m_lock);
-
-        Config cfg = ReadConfig();
-
-        char log[MAX_PATH];
-        _snprintf_s(log, sizeof(log), _TRUNCATE, "%ls\\%ls", g_dir, kLogName);
-        LogRaw("engine: init %dx%d (model load may take a few seconds)...", w, h);
-
-        // The whole init must hold m_lock: dlssnr2_init() releases and recreates
-        // the D3D12 feature + textures, while the player's streaming thread may
-        // be inside dlssnr2_process() on the very same objects. Without this the
-        // two race and that is a use-after-free inside the engine.
+        char log[MAX_PATH]; _snprintf_s(log, sizeof(log), _TRUNCATE, "%ls\\%ls", g_dir, kLogName);
+        LogRaw("engine: init %dx%d (%s)...", w, h, want10Bit ? "10-bit P010" : "8-bit NV12");
+        // Never overwrite live UI options from INI once SeedOptionsOnce() has run!
         EnterCriticalSection(&m_lock);
-        // Prefer the cached options: if the panel changed something while the
-        // model was still loading, that choice must survive the init rather than
-        // being overwritten by the INI values read at construction time.
-        if (!m_optDirty) {
-            m_layerCount = dlssnr::LayerClampCount(cfg.layerCount);
-            for (int i = 0; i < dlssnr::kMaxLayers; ++i)
-                m_layers[i] = dlssnr::LayerClamp(cfg.layers[i]);
-            if (m_selLayer > m_layerCount - 1) m_selLayer = m_layerCount - 1;
-            m_optEnabled = cfg.enabled;
-        }
-        dlssnr::SetOptions(Opts());
-        m_optDirty = false;
-        const int wantScale = (int)m_wantScale;
-        const int wantModel = (int)m_wantModel;
-        const bool ok = dlssnr::Init(w, h, g_dir, log, wantScale, wantModel);
+        EnterCriticalSection(&m_optLock);
+        const dlssnr::Options snap = OptsLocked();
+        LeaveCriticalSection(&m_optLock);
+        dlssnr::SetOptions(snap);
+        const bool ok = dlssnr::Init(w, h, g_dir, log, wantScale, wantModel, want10Bit);
         if (ok) {
-            m_w = dlssnr::Width();
-            m_h = dlssnr::Height();
-            // Record what we ASKED for, not what came back: a reduced size that
-            // is not usable falls back to native inside the engine, and storing
-            // the applied value here would make the worker re-init for ever.
-            m_scale        = wantScale;
-            m_appliedScale = dlssnr::ProcScalePercent();
-            // The model splits the same way: `m_model` is the request (so the
-            // worker's comparison settles), `m_appliedModel` is what the features
-            // were actually created with -- the DLL can refuse a preset, and then
-            // the panel has to show the truth rather than the request.
-            m_model         = wantModel;
-            m_appliedModel  = dlssnr::ModelPreset();
+            m_w = dlssnr::Width(); m_h = dlssnr::Height(); m_is10Bit = dlssnr::Is10Bit();
+            m_scale = wantScale; m_appliedScale = dlssnr::ProcScalePercent();
+            m_model = wantModel; m_appliedModel = dlssnr::ModelPreset();
             m_modelFellBack = dlssnr::ModelFellBack();
-            m_ready = true;
-            m_failed = false;
+            m_ready = true; m_failed = false;
         }
         LeaveCriticalSection(&m_lock);
-
-        if (!ok) {
-            LogRaw("engine: init FAILED %dx%d at %d%% -> staying in passthrough",
-                   w, h, wantScale);
-            return;   // keep thread alive; a later type change may succeed
+        if (g_shared) {
+            g_shared->engineReady = ok ? 1 : 0;
+            g_shared->engineGaveUp = m_latch.gaveUp ? 1 : 0;
+            if (ok) {
+                g_shared->engineW = m_w; g_shared->engineH = m_h;
+                g_shared->layersRequested = OptLayerCount(); g_shared->layersActive = dlssnr::ActiveLayers();
+                g_shared->modelRequested = m_optModel; g_shared->modelApplied = m_appliedModel;
+            }
         }
-        LogRaw("engine: READY %dx%d, network %dx%d (%d%% asked, %d%% applied), "
-               "model preset %d requested / %d applied%s",
-               m_w, m_h, dlssnr::ProcWidth(), dlssnr::ProcHeight(),
-               wantScale, m_appliedScale, wantModel, m_appliedModel,
-               m_modelFellBack ? " (DLL REFUSED the request -> its default)" : "");
-        // The UI is the tray icon, which owns its own thread and opens the
-        // native control panel; nothing to launch from here (and no Python).
+        if (ok) LogRaw("engine: READY %dx%d, net %dx%d (%d%% asked / %d%% applied), preset %d/%d",
+                       m_w, m_h, dlssnr::ProcWidth(), dlssnr::ProcHeight(), wantScale, m_appliedScale, wantModel, m_appliedModel);
+        else    LogRaw("engine: init FAILED %dx%d at %d%% -> passthrough", w, h, wantScale);
     }
-
-    volatile bool m_ready;
-    volatile bool m_failed;
-    int          m_w, m_h;
-    int          m_scale = 100;          // what this session was built for
-    int          m_appliedScale = 100;   // what the engine actually used
-    HANDLE       m_thread;
-    // Requested geometry. Written from graph threads with InterlockedExchange
-    // (never under m_lock) and read by the worker; aligned 32-bit accesses.
-    volatile LONG m_wantW = 0, m_wantH = 0;
-    // The network scale THIS session was created for (100 = native). Kept apart
-    // from the applied value so a fallback to native does not look like a
-    // mismatch that needs re-initialising.
-    volatile LONG m_wantScale = 100;
-    // Which network the session should be built for, and the two values that
-    // describe what happened: `m_model` is the request the current session was
-    // built for (so the worker's comparison settles), `m_appliedModel` is what
-    // the features were created with. See SetModel().
-    volatile LONG m_wantModel = 0;
-    int           m_model = -1;          // -1 = no session yet, so the first wins
-    int           m_appliedModel = 0;
-    bool          m_modelFellBack = false;
-    HANDLE       m_evtWake;
-    volatile bool m_quit;
-    CRITICAL_SECTION m_lock;
-    // init-attempt bookkeeping (guards against a hot retry loop on failure)
-    static const int kMaxTries = 3;
-    int  m_tryW = 0, m_tryH = 0, m_tryScale = -1, m_tryModel = -1, m_tries = 0;
-    bool m_gaveUp = false;
-    // Set by NewSession() (a player thread) and consumed by the worker, which
-    // owns the actual bookkeeping fields.
-    volatile LONG m_sessionReset = 0;
-    // engine options (kept here so a panel change before init still applies)
-    bool  m_optEnabled = true;
-    bool  m_seeded     = false;
-    // The chain. m_layers[0..m_layerCount-1] are the layers in use; the rest are
-    // kept so shrinking and re-growing the chain does not lose settings.
-    // WRITTEN under m_lock (SetLayer / SetLayerCount) but READ without it by the
-    // panel's refresh path: plain ints cannot tear, and the worst case is one
-    // refresh that shows a mix of the old and the new values.
+    volatile bool m_ready = false, m_failed = false, m_quit = false;
+    int  m_w = 0, m_h = 0, m_scale = 100, m_appliedScale = 100, m_model = -1, m_appliedModel = 0;
+    bool m_is10Bit = false, m_modelFellBack = false, m_seeded = false;
+    HANDLE m_thread = nullptr, m_evtWake = nullptr;
+    volatile LONG m_wantW = 0, m_wantH = 0, m_wantScale = 100, m_wantModel = 0, m_want10Bit = 0, m_sessionReset = 0, m_paramRev = 0;
+    CRITICAL_SECTION m_lock{}, m_reqLock{};
+    mutable CRITICAL_SECTION m_optLock{};
+    dlssnr::RebuildLatch m_latch;
+    volatile bool m_optEnabled = true;
     dlssnr::LayerCfg m_layers[dlssnr::kMaxLayers];
-    int   m_layerCount = 1;
-    int   m_selLayer   = 0;              // 0-based: the layer the UI edits
-    bool  m_optDropFrames = true;        // late-frame policy switch
-    int   m_optMaxLagMs   = 0;           // 0 = auto (one frame interval)
-    bool  m_optProcEnabled = false;      // reduced-resolution switch
-    int   m_extrapPct = 100;             // extrapolation gain, 100 = off
-    int   m_procUps = 2;                 // reduced-res upsample path
-    int   m_optProcScale   = 50;         // its slider, 25..100 (% of the video)
-    int   m_optModel       = 0;          // which network to build for (0 = default)
-    volatile bool m_optDirty = false;
-    volatile double m_lastProcessMs = 0.0;
-    volatile LONG m_paramRev = 0;
+    int   m_layerCount = 1, m_selLayer = 0, m_optMaxLagMs = 0, m_extrapPct = 100, m_procUps = 2;
+    int   m_flowMode = 0, m_colorMatrix = dlssnr::kColorBt709, m_transferFunc = dlssnr::kTransferSdr;
+    int   m_hdrProtect = 90, m_optProcScale = 50, m_optModel = 0;
+    bool  m_optDropFrames = true, m_optProcEnabled = false, m_colorFullRange = false, m_colorExplicit = false;
+    float m_hdrPeakNits = 1000.0f;
+    volatile double m_lastProcessMs = 0.0, m_frameIntervalMs = 0.0;
 };
-
-// The native UI (tray icon + settings window) and the DirectShow property page.
-// Both are ours and are compiled into this same translation unit.
-#include "dlssnr_ui.h"
+#include "dlssnr_ui_v3.h"
 #include "dlssnr_page.h"
-
 // ---------------------------------------------------------------------------
 // media-type helpers
-//
-// The filter accepts BOTH packed RGB and planar YUV 4:2:0. YUV matters because
-// players overwhelmingly decode to NV12 (hardware decoders almost always do),
-// and a filter that only takes RGB24 simply never gets inserted.
-//
-// It also accepts BOTH FORMAT_VideoInfo and FORMAT_VideoInfo2. Decoders and
-// renderers commonly negotiate with VideoInfo2 (it carries interlacing / aspect
-// info), and rejecting it means the graph is never built -- the filter gets
-// created and then never receives a single frame.
-//
-// RGB24 is accepted as the engine's native layout: MEDIASUBTYPE_RGB24 is B,G,R
-// in memory (the Windows DIB convention -- the name lies, like x2rgb10le did).
-// YUV is converted to BGR24 in the staging buffer, so the engine only ever sees
-// its native format.
 // ---------------------------------------------------------------------------
-static bool IsYuvType(const AM_MEDIA_TYPE* pmt) {
-    if (!pmt) return false;
-    return pmt->subtype == MEDIASUBTYPE_NV12 ||
-           pmt->subtype == MEDIASUBTYPE_YV12 ||
-           pmt->subtype == MEDIASUBTYPE_IYUV ||
-           pmt->subtype == MEDIASUBTYPE_I420_G;
+static bool IsNv12Type(const AM_MEDIA_TYPE* p) { return p && p->subtype == MEDIASUBTYPE_NV12; }
+static bool IsP010Type(const AM_MEDIA_TYPE* p) { return p && p->subtype == MEDIASUBTYPE_P010_G; }
+static bool IsYuvType(const AM_MEDIA_TYPE* p) {
+    return p && (p->subtype == MEDIASUBTYPE_NV12 || p->subtype == MEDIASUBTYPE_P010_G ||
+                 p->subtype == MEDIASUBTYPE_YV12 || p->subtype == MEDIASUBTYPE_IYUV || p->subtype == MEDIASUBTYPE_I420_G);
 }
-
-static bool IsVideoInfoFormat(const AM_MEDIA_TYPE* pmt) {
-    if (!pmt) return false;
-    if (pmt->formattype == FORMAT_VideoInfo)
-        return pmt->pbFormat && pmt->cbFormat >= sizeof(VIDEOINFOHEADER);
-    if (pmt->formattype == FORMAT_VideoInfo2)
-        return pmt->pbFormat && pmt->cbFormat >= sizeof(VIDEOINFOHEADER2);
-    return false;
+static bool IsVideoInfoFormat(const AM_MEDIA_TYPE* p) {
+    if (!p || !p->pbFormat) return false;
+    return (p->formattype == FORMAT_VideoInfo  && p->cbFormat >= sizeof(VIDEOINFOHEADER)) ||
+           (p->formattype == FORMAT_VideoInfo2 && p->cbFormat >= sizeof(VIDEOINFOHEADER2));
 }
-
-// Points at the BITMAPINFOHEADER inside either format block.
-static BITMAPINFOHEADER* BitmapHeaderOf(AM_MEDIA_TYPE* pmt) {
-    if (!pmt || !pmt->pbFormat) return nullptr;
-    if (pmt->formattype == FORMAT_VideoInfo && pmt->cbFormat >= sizeof(VIDEOINFOHEADER))
-        return &((VIDEOINFOHEADER*)pmt->pbFormat)->bmiHeader;
-    if (pmt->formattype == FORMAT_VideoInfo2 && pmt->cbFormat >= sizeof(VIDEOINFOHEADER2))
-        return &((VIDEOINFOHEADER2*)pmt->pbFormat)->bmiHeader;
+static BITMAPINFOHEADER* BitmapHeaderOf(AM_MEDIA_TYPE* p) {
+    if (!p || !p->pbFormat) return nullptr;
+    if (p->formattype == FORMAT_VideoInfo  && p->cbFormat >= sizeof(VIDEOINFOHEADER))  return &((VIDEOINFOHEADER*)p->pbFormat)->bmiHeader;
+    if (p->formattype == FORMAT_VideoInfo2 && p->cbFormat >= sizeof(VIDEOINFOHEADER2)) return &((VIDEOINFOHEADER2*)p->pbFormat)->bmiHeader;
     return nullptr;
 }
-static const BITMAPINFOHEADER* BitmapHeaderOf(const AM_MEDIA_TYPE* pmt) {
-    return BitmapHeaderOf(const_cast<AM_MEDIA_TYPE*>(pmt));
+static const BITMAPINFOHEADER* BitmapHeaderOf(const AM_MEDIA_TYPE* p) { return BitmapHeaderOf(const_cast<AM_MEDIA_TYPE*>(p)); }
+static bool IsSupportedType(const AM_MEDIA_TYPE* p) {
+    if (!p || p->majortype != MEDIATYPE_Video || !IsVideoInfoFormat(p)) return false;
+    if (!(p->subtype == MEDIASUBTYPE_RGB24 || p->subtype == MEDIASUBTYPE_RGB32 || IsYuvType(p))) return false;
+    const BITMAPINFOHEADER* bmi = BitmapHeaderOf(p);
+    return bmi && dlssnr::IsValidVideoGeometry(bmi->biWidth, bmi->biHeight);
 }
-
-static bool IsSupportedType(const AM_MEDIA_TYPE* pmt) {
-    if (!pmt) return false;
-    if (pmt->majortype != MEDIATYPE_Video) return false;
-    if (!IsVideoInfoFormat(pmt)) return false;
-    if (pmt->subtype == MEDIASUBTYPE_RGB24) return true;
-    if (pmt->subtype == MEDIASUBTYPE_RGB32) return true;
-    if (IsYuvType(pmt)) return true;
-    return false;
+static int BytesPerPixel(const AM_MEDIA_TYPE* p) {
+    if (IsP010Type(p)) return 2;
+    if (IsYuvType(p))  return 1;
+    return (p->subtype == MEDIASUBTYPE_RGB32) ? 4 : 3;
 }
-
-static int BytesPerPixel(const AM_MEDIA_TYPE* pmt) {
-    // For planar YUV this is a nominal value; the real layout is handled by the
-    // conversion path. Kept because the RGB paths call it.
-    if (IsYuvType(pmt)) return 1;
-    return (pmt->subtype == MEDIASUBTYPE_RGB32) ? 4 : 3;
+static long SampleSizeOf(const AM_MEDIA_TYPE* p, int w, int h) {
+    if (IsP010Type(p)) return (long)dlssnr::YuvPlaneBufferBytes(w, h, true);
+    if (IsYuvType(p))  return (long)dlssnr::YuvPlaneBufferBytes(w, h, false);
+    return (long)dlssnr::StrideOf(w, BytesPerPixel(p)) * (h < 0 ? -h : h);
 }
-
-// DirectShow packs rows to a DWORD boundary regardless of the nominal width.
-static int StrideOf(int w, int bpp) {
-    return ((w * bpp + 3) & ~3);
-}
-
-// Buffer size for a media type. YUV 4:2:0 is width*height*3/2 (plus the DIB row
-// padding on the luma plane only, which is how hardware decoders lay it out).
-static long SampleSizeOf(const AM_MEDIA_TYPE* pmt, int w, int h) {
-    if (IsYuvType(pmt)) return (long)StrideOf(w, 1) * h * 3 / 2;
-    return (long)StrideOf(w, BytesPerPixel(pmt)) * h;
-}
-
-// ---------------------------------------------------------------------------
-// YUV 4:2:0 -> BGR24 (BT.709 limited range, matching the reported "色彩空间" of
-// typical HD sources; the coefficients keep the round-trip error under 3/255).
-// ---------------------------------------------------------------------------
-static inline BYTE Clip8(int v) { return (BYTE)(v < 0 ? 0 : (v > 255 ? 255 : v)); }
-
-// ---------------------------------------------------------------------------
-// NV12 -> packed BGR24.
-//
-// This is on the per-frame hot path, and the scalar version is expensive: at
-// 3840x2076 it costs ~29 ms/frame, i.e. 0.82 GB/s of output - two orders of
-// magnitude below memory bandwidth, so it is instruction-bound, not
-// bandwidth-bound. The build is /O2 with no /arch: flag, so MSVC never
-// vectorised it. The host DLL (dlssnr-toolkit) already vectorises its own
-// BGR<->RGBA helpers with SSSE3, so this just brings the filter to the same
-// standard. Measured ~13x faster, and BIT-EXACT with the scalar loop it
-// replaces (verified byte-for-byte over odd geometries, 1x1, 3840x2076, and
-// real 4K frames - see tools/simd_conv_nv12_to_bgr.cpp).
-//
-// Coefficients are BT.709 limited range, matching the "色彩空间" typical HD
-// sources report; measured round-trip error <= 3/255.
-// ---------------------------------------------------------------------------
-static void Nv12ToBgr24_scalar(const BYTE* src, int w, int h, int strideY, int strideUV,
-                               BYTE* dst) {
-    for (int y = 0; y < h; ++y) {
-        const BYTE* yrow = src + (size_t)y * strideY;
-        const BYTE* uv = src + (size_t)strideY * h + (size_t)(y >> 1) * strideUV;
-        BYTE* drow = dst + (size_t)y * w * 3;
-        for (int x = 0; x < w; ++x) {
-            const int Y = yrow[x];
-            const int U = uv[(x >> 1) * 2];
-            const int V = uv[(x >> 1) * 2 + 1];
-            const int C = Y - 16;
-            const int D = U - 128;
-            const int E = V - 128;
-            drow[x * 3 + 0] = Clip8((298 * C + 541 * D + 128) >> 8);           // B
-            drow[x * 3 + 1] = Clip8((298 * C - 55 * D - 136 * E + 128) >> 8);  // G
-            drow[x * 3 + 2] = Clip8((298 * C + 459 * E + 128) >> 8);           // R
-        }
-    }
-}
-
-#if defined(_M_X64) || defined(_M_IX86)
-// Filled once in DllMain; DllMain runs before any pin exists.
 static bool g_convSSSE3 = false;
-
-// 8 pixels -> 8 channel bytes in the low half of the register. idx: 0=B 1=G 2=R.
-static inline __m128i Nv12Bgr8(__m128i C, __m128i D, __m128i E, int idx) {
-    const __m128i zero = _mm_setzero_si128();
-    const __m128i k128 = _mm_set1_epi32(128);
-    __m128i lo, hi, p;
-    if (idx == 0) {                                    // B = (298C + 541D + 128)>>8
-        const __m128i k = _mm_setr_epi16(298, 541, 298, 541, 298, 541, 298, 541);
-        lo = _mm_madd_epi16(_mm_unpacklo_epi16(C, D), k);
-        hi = _mm_madd_epi16(_mm_unpackhi_epi16(C, D), k);
-    } else if (idx == 2) {                             // R = (298C + 459E + 128)>>8
-        const __m128i k = _mm_setr_epi16(298, 459, 298, 459, 298, 459, 298, 459);
-        lo = _mm_madd_epi16(_mm_unpacklo_epi16(C, E), k);
-        hi = _mm_madd_epi16(_mm_unpackhi_epi16(C, E), k);
-    } else {                                           // G = (298C - 55D - 136E + 128)>>8
-        const __m128i kcd = _mm_setr_epi16(298, -55, 298, -55, 298, -55, 298, -55);
-        const __m128i ke  = _mm_setr_epi16(-136, 0, -136, 0, -136, 0, -136, 0);
-        lo = _mm_add_epi32(_mm_madd_epi16(_mm_unpacklo_epi16(C, D), kcd),
-                           _mm_madd_epi16(_mm_unpacklo_epi16(E, zero), ke));
-        hi = _mm_add_epi32(_mm_madd_epi16(_mm_unpackhi_epi16(C, D), kcd),
-                           _mm_madd_epi16(_mm_unpackhi_epi16(E, zero), ke));
-    }
-    // >>8 is arithmetic: the scalar code shifts a signed int.
-    lo = _mm_srai_epi32(_mm_add_epi32(lo, k128), 8);
-    hi = _mm_srai_epi32(_mm_add_epi32(hi, k128), 8);
-    p  = _mm_packs_epi32(lo, hi);                      // 8 x int16 (saturated)
-    return _mm_packus_epi16(p, p);                     // 8 bytes, clipped 0..255 = Clip8
-}
-
-static void Nv12ToBgr24_simd(const BYTE* src, int w, int h, int strideY, int strideUV,
-                             BYTE* dst) {
-    const BYTE* uvbase = src + (size_t)strideY * h;
-    const __m128i zero = _mm_setzero_si128();
-    const __m128i c16  = _mm_set1_epi16(16);
-    const __m128i c128 = _mm_set1_epi16(128);
-    // bg = [B0 G0 B1 G1 ...]; splice R into every 3rd byte of the BGR stream.
-    const __m128i m_bg0 = _mm_setr_epi8(0,1,-1,2,3,-1,4,5,-1,6,7,-1,8,9,-1,10);
-    const __m128i m_r0  = _mm_setr_epi8(-1,-1,0,-1,-1,1,-1,-1,2,-1,-1,3,-1,-1,4,-1);
-    const __m128i m_bg1 = _mm_setr_epi8(11,-1,12,13,-1,14,15,-1,-1,-1,-1,-1,-1,-1,-1,-1);
-    const __m128i m_r1  = _mm_setr_epi8(-1,5,-1,-1,6,-1,-1,7,-1,-1,-1,-1,-1,-1,-1,-1);
-
-    for (int y = 0; y < h; ++y) {
-        const BYTE* yrow  = src    + (size_t)y * strideY;
-        const BYTE* uvrow = uvbase + (size_t)(y >> 1) * strideUV;
-        BYTE* drow = dst + (size_t)y * w * 3;
-        int x = 0;
-        for (; x + 8 <= w; x += 8) {
-            __m128i Y = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)(yrow + x)), zero);
-            __m128i C = _mm_sub_epi16(Y, c16);
-
-            // 8 px need 4 chroma samples; in a packed NV12 row the chroma for
-            // pixel x starts at byte x.
-            __m128i UV = _mm_unpacklo_epi8(_mm_loadl_epi64((const __m128i*)(uvrow + x)), zero);
-            __m128i D = _mm_shufflehi_epi16(_mm_shufflelo_epi16(UV, _MM_SHUFFLE(2,2,0,0)),
-                                            _MM_SHUFFLE(2,2,0,0));
-            __m128i E = _mm_shufflehi_epi16(_mm_shufflelo_epi16(UV, _MM_SHUFFLE(3,3,1,1)),
-                                            _MM_SHUFFLE(3,3,1,1));
-            D = _mm_sub_epi16(D, c128);
-            E = _mm_sub_epi16(E, c128);
-
-            __m128i bg = _mm_unpacklo_epi8(Nv12Bgr8(C, D, E, 0),   // B
-                                           Nv12Bgr8(C, D, E, 1));   // G
-            __m128i R  = Nv12Bgr8(C, D, E, 2);
-            __m128i c0 = _mm_or_si128(_mm_shuffle_epi8(bg, m_bg0),
-                                      _mm_shuffle_epi8(R,  m_r0));
-            __m128i c1 = _mm_or_si128(_mm_shuffle_epi8(bg, m_bg1),
-                                      _mm_shuffle_epi8(R,  m_r1));
-            BYTE* d = drow + (size_t)x * 3;
-            _mm_storeu_si128((__m128i*)d, c0);          // bytes 0..15
-            _mm_storel_epi64((__m128i*)(d + 16), c1);   // bytes 16..23
-        }
-        for (; x < w; ++x) {                            // tail
-            const int Y = yrow[x];
-            const int U = uvrow[(x >> 1) * 2];
-            const int V = uvrow[(x >> 1) * 2 + 1];
-            const int C = Y - 16, D = U - 128, E = V - 128;
-            drow[x * 3 + 0] = Clip8((298 * C + 541 * D + 128) >> 8);
-            drow[x * 3 + 1] = Clip8((298 * C - 55 * D - 136 * E + 128) >> 8);
-            drow[x * 3 + 2] = Clip8((298 * C + 459 * E + 128) >> 8);
+static void ExtractColorInfo(const AM_MEDIA_TYPE* pmt, int w, int h,
+                             int* outMatrix, bool* outFullRange, int* outTransfer, bool* outExplicit) {
+    int mat = (w > 0 && h > 0 && w < 1280 && h < 720) ? dlssnr::kColorBt601 : dlssnr::kColorBt709;
+    bool full = false, expl = false; int tf = dlssnr::kTransferSdr;
+    if (pmt && pmt->pbFormat && pmt->formattype == FORMAT_VideoInfo2 && pmt->cbFormat >= sizeof(VIDEOINFOHEADER2)) {
+        const DWORD flags = ((const VIDEOINFOHEADER2*)pmt->pbFormat)->dwControlFlags;
+        if ((flags & 0x81u) == 0x81u) {
+            const DWORD nr = (flags >> 12) & 7u, tm = (flags >> 15) & 7u, pr = (flags >> 22) & 0x1Fu, tfn = (flags >> 27) & 0x1Fu;
+            if (nr == 1u) { full = true; expl = true; } else if (nr == 2u) { full = false; expl = true; }
+            if (tm == 1u || tm == 3u) { mat = dlssnr::kColorBt709; expl = true; }
+            else if (tm == 2u)        { mat = dlssnr::kColorBt601; expl = true; }
+            else if (tm >= 4u || pr == 9u) { mat = dlssnr::kColorBt2020; expl = true; }
+            if (tfn == 15u) { tf = dlssnr::kTransferPq; expl = true; }
+            else if (tfn == 16u) { tf = dlssnr::kTransferHlg; expl = true; }
         }
     }
+    if (outMatrix) *outMatrix = mat; if (outFullRange) *outFullRange = full;
+    if (outTransfer) *outTransfer = tf; if (outExplicit) *outExplicit = expl;
 }
-#endif  // x86
-
-static void Nv12ToBgr24(const BYTE* src, int w, int h, int strideY, int strideUV,
-                        BYTE* dst) {
-#if defined(_M_X64) || defined(_M_IX86)
-    if (g_convSSSE3) { Nv12ToBgr24_simd(src, w, h, strideY, strideUV, dst); return; }
-#endif
-    Nv12ToBgr24_scalar(src, w, h, strideY, strideUV, dst);
+static void PreviewYuvToBgr24(const BYTE* src, int w, int h, int strideY, int strideUV,
+                              BYTE* dst, bool isP010, int colorMatrix, bool fullRange, int transferFunc) {
+    if (isP010) DlsNrP010ToBgr24(src, w, h, strideY, strideUV, dst, colorMatrix, fullRange, transferFunc);
+    else if (transferFunc != dlssnr::kTransferSdr) DlsNrNv12ToBgr24Hdr(src, w, h, strideY, strideUV, dst, colorMatrix, fullRange, transferFunc);
+    else DlsNrNv12ToBgr24Ex(src, w, h, strideY, strideUV, dst, g_convSSSE3, colorMatrix, fullRange);
 }
-
-// Converts packed BGR24 back to NV12. Chroma is averaged over each 2x2 block,
-// which is the correct inverse of the replication used above (picking one pixel
-// instead would bias chroma toward whichever sample DLSSNR happened to move).
-// Copies one frame (whatever the graph's pixel format is) into packed top-down
-// BGR24, which is exactly what the panel needs for StretchDIBits.
-static void DlssNrToBgr24(const BYTE* src, int w, int h, int bpp, bool isYuv,
-                          int stride, BYTE* dst) {
-    const int packed = w * 3;
-    if (isYuv) { Nv12ToBgr24(src, w, h, stride, stride, dst); return; }
-    if (bpp == 3) {
-        if (stride == packed) {
-            memcpy(dst, src, (size_t)packed * h);
-        } else {
-            for (int y = 0; y < h; ++y)
-                memcpy(dst + (size_t)y * packed, src + (size_t)y * stride, packed);
-        }
-        return;
-    }
-    for (int y = 0; y < h; ++y) {                 // RGB32: drop the unused byte
-        const BYTE* s = src + (size_t)y * stride;
-        BYTE* d = dst + (size_t)y * packed;
-        for (int x = 0; x < w; ++x) {
-            d[x * 3 + 0] = s[x * 4 + 0];
-            d[x * 3 + 1] = s[x * 4 + 1];
-            d[x * 3 + 2] = s[x * 4 + 2];
-        }
-    }
-}
-
-// Mirrors the frame the filter just processed into the preview buffer: original on
-// the left half of the buffer, engine output on the right. Called from the streaming
-// path, so it only runs while the compare window is open.
 static void DlssNrPreviewFrame(const BYTE* pOrig, const BYTE* pProc, int w, int h,
-                               int bpp, bool isYuv, int stride) {
+                               int bpp, bool isNv12, bool isP010, bool isYuv, int inStride, int outStride,
+                               int64_t pts100ns, bool hasPts, bool processed, LONG paramRev,
+                               int colorMatrix, bool fullRange, int transferFunc) {
     if (!g_prevOn || w <= 0 || h <= 0 || !pOrig || !pProc) return;
-    const size_t need = (size_t)w * 3 * h;
+    if (isYuv && !isNv12 && !isP010) return;
+    const int ch = (h + 1) / 2;
+    const size_t rowStride  = (size_t)dlssnr::StrideOf(w, isP010 ? 2 : 1);
+    const size_t yRowBytes  = (size_t)w * (isP010 ? 2u : 1u);
+    const size_t uvRowBytes = (size_t)((w + 1) / 2) * (isP010 ? 4u : 2u);
+    const size_t yuvNeed    = rowStride * (size_t)(h + ch);
+    const size_t bgrNeed    = (size_t)w * 3 * (size_t)h;
     EnterCriticalSection(&g_prevCs);
-    if (g_prevCap < need) {
-        BYTE* nb = (BYTE*)realloc(g_prevBuf, need * 2);
-        if (!nb) { LeaveCriticalSection(&g_prevCs); return; }
-        g_prevBuf = nb;
-        g_prevCap = need;
+    if (g_prevFrozen && g_prevCount > 0 && !g_prevPlayerPaused) { LeaveCriticalSection(&g_prevCs); return; }
+    int newLimit = DlssNrPreviewRingCapFor(w, h);
+    if (isP010 && newLimit > 6) newLimit = (newLimit + 1) / 2;
+    if (g_prevW != w || g_prevH != h || g_prevRingLimit != newLimit) {
+        g_prevW = w; g_prevH = h; g_prevRingLimit = newLimit;
+        g_prevHead = g_prevCount = 0; g_prevViewOffset = g_prevViewSlot = -1;
+        for (int i = 0; i < kPrevRingMax; ++i) g_prevRing[i].valid = false;
     }
-    DlssNrToBgr24(pOrig, w, h, bpp, isYuv, stride, g_prevBuf);
-    DlssNrToBgr24(pProc, w, h, bpp, isYuv, stride, g_prevBuf + need);
-    g_prevW = w;
-    g_prevH = h;
+    DlssNrPreviewSlot& sl = g_prevRing[g_prevHead];
+    sl.valid = sl.hasNv12 = false; sl.isP010 = isP010;
+    if (isNv12 || isP010) {
+        if (sl.nv12Cap < yuvNeed) {
+            BYTE* no = (BYTE*)realloc(sl.origNv12, yuvNeed), * np = (BYTE*)realloc(sl.procNv12, yuvNeed);
+            if (no) sl.origNv12 = no; if (np) sl.procNv12 = np;
+            if (!no || !np) { LeaveCriticalSection(&g_prevCs); return; }
+            sl.nv12Cap = yuvNeed;
+        }
+        for (int y = 0; y < h; ++y) {
+            memcpy(sl.origNv12 + (size_t)y * rowStride, pOrig + (size_t)y * inStride,  yRowBytes);
+            memcpy(sl.procNv12 + (size_t)y * rowStride, pProc + (size_t)y * outStride, yRowBytes);
+        }
+        const BYTE* oUv = pOrig + (size_t)inStride * h, * pUv = pProc + (size_t)outStride * h;
+        BYTE* dOUv = sl.origNv12 + rowStride * h, * dPUv = sl.procNv12 + rowStride * h;
+        for (int y = 0; y < ch; ++y) {
+            memcpy(dOUv + (size_t)y * rowStride, oUv + (size_t)y * inStride,  uvRowBytes);
+            memcpy(dPUv + (size_t)y * rowStride, pUv + (size_t)y * outStride, uvRowBytes);
+        }
+        sl.hasNv12 = true;
+    } else {
+        if (sl.bgrCap < bgrNeed) {
+            BYTE* no = (BYTE*)realloc(sl.origBgr, bgrNeed), * np = (BYTE*)realloc(sl.procBgr, bgrNeed);
+            if (no) sl.origBgr = no; if (np) sl.procBgr = np;
+            if (!no || !np) { LeaveCriticalSection(&g_prevCs); return; }
+            sl.bgrCap = bgrNeed;
+        }
+        auto toBgr = [&](const BYTE* src, int st, BYTE* dst) {
+            const int packed = w * 3;
+            for (int y = 0; y < h; ++y) {
+                if (bpp == 3) memcpy(dst + (size_t)y * packed, src + (size_t)y * st, packed);
+                else {
+                    const BYTE* s = src + (size_t)y * st; BYTE* d = dst + (size_t)y * packed;
+                    for (int x = 0; x < w; ++x) { d[x*3] = s[x*4]; d[x*3+1] = s[x*4+1]; d[x*3+2] = s[x*4+2]; }
+                }
+            }
+        };
+        toBgr(pOrig, inStride, sl.origBgr); toBgr(pProc, outStride, sl.procBgr);
+    }
+    sl.w = w; sl.h = h; sl.frameId = ++g_prevFrameSeq; sl.pts100ns = pts100ns; sl.hasPts = hasPts;
+    sl.processed = processed; sl.reInferred = false; sl.paramRev = paramRev;
+    sl.colorMatrix = colorMatrix; sl.fullRange = fullRange; sl.transferFunc = transferFunc; sl.valid = true;
+    g_prevHead = (g_prevHead + 1) % g_prevRingLimit;
+    if (g_prevCount < g_prevRingLimit) ++g_prevCount;
+    if (g_prevFrozen && g_prevPlayerPaused) g_prevViewOffset = g_prevCount - 1;
     LeaveCriticalSection(&g_prevCs);
     DlssNrPreviewTouch();
 }
-
-static void Bgr24ToNv12(const BYTE* src, int w, int h, int strideY, int strideUV,
-                        BYTE* dst) {
-    for (int y = 0; y < h; ++y) {
-        const BYTE* srow = src + (size_t)y * w * 3;
-        BYTE* yrow = dst + (size_t)y * strideY;
-        for (int x = 0; x < w; ++x) {
-            const int B = srow[x * 3 + 0], G = srow[x * 3 + 1], R = srow[x * 3 + 2];
-            const int yv = ((47 * R + 157 * G + 16 * B + 128) >> 8) + 16;
-            yrow[x] = Clip8(yv);
-        }
-    }
-    const int cw = (w + 1) / 2, ch = (h + 1) / 2;
-    for (int cy = 0; cy < ch; ++cy) {
-        BYTE* uv = dst + (size_t)strideY * h + (size_t)cy * strideUV;
-        for (int cx = 0; cx < cw; ++cx) {
-            int sr = 0, sg = 0, sb = 0, n = 0;
-            for (int dy = 0; dy < 2; ++dy) {
-                const int y = cy * 2 + dy;
-                if (y >= h) break;
-                const BYTE* srow = src + (size_t)y * w * 3;
-                for (int dx = 0; dx < 2; ++dx) {
-                    const int x = cx * 2 + dx;
-                    if (x >= w) break;
-                    sb += srow[x * 3 + 0]; sg += srow[x * 3 + 1]; sr += srow[x * 3 + 2];
-                    ++n;
-                }
-            }
-            if (!n) n = 1;
-            const int R = sr / n, G = sg / n, B = sb / n;
-            const int u = ((-26 * R - 87 * G + 112 * B + 128) >> 8) + 128;
-            const int v = ((112 * R - 102 * G - 10 * B + 128) >> 8) + 128;
-            uv[cx * 2 + 0] = Clip8(u);
-            uv[cx * 2 + 1] = Clip8(v);
-        }
-    }
-}
-
-
-
 static void FreeMediaType(AM_MEDIA_TYPE& mt) {
     if (mt.cbFormat && mt.pbFormat) CoTaskMemFree(mt.pbFormat);
     if (mt.pUnk) mt.pUnk->Release();
     mt.cbFormat = 0; mt.pbFormat = nullptr; mt.pUnk = nullptr;
 }
-
 static HRESULT CopyMediaType(AM_MEDIA_TYPE& dst, const AM_MEDIA_TYPE* src) {
     if (!src) return E_POINTER;
     dst = *src;
@@ -1540,117 +932,72 @@ static HRESULT CopyMediaType(AM_MEDIA_TYPE& dst, const AM_MEDIA_TYPE* src) {
         dst.pbFormat = (BYTE*)CoTaskMemAlloc(src->cbFormat);
         if (!dst.pbFormat) { dst.cbFormat = 0; return E_OUTOFMEMORY; }
         memcpy(dst.pbFormat, src->pbFormat, src->cbFormat);
-    } else {
-        dst.pbFormat = nullptr; dst.cbFormat = 0;
-    }
+    } else { dst.pbFormat = nullptr; dst.cbFormat = 0; }
     if (dst.pUnk) dst.pUnk->AddRef();
     return S_OK;
 }
-
-static void MakeVideoType(AM_MEDIA_TYPE& mt, const AM_MEDIA_TYPE* ref, int w, int h, int bpp,
-                          bool wantVideoInfo2 = false) {
+static void MakeVideoType(AM_MEDIA_TYPE& mt, const AM_MEDIA_TYPE* ref, int w, int h, int bpp, bool wantV2 = false) {
     ZeroMemory(&mt, sizeof(mt));
-    // No geometry => publish NOTHING. Inventing a size here (a previous version
-    // hardcoded 1920x1080) is actively harmful: the graph builder takes the
-    // enumerated type at face value and then connects with a geometry that does
-    // not match the real stream, so the graph never completes.
-    if (w <= 0 || h <= 0) return;
-    mt.majortype  = MEDIATYPE_Video;
-    if (bpp == 0) {
-        // YUV 4:2:0 (NV12): the format players actually decode to.
-        mt.subtype = MEDIASUBTYPE_NV12;
-    } else {
-        mt.subtype = (bpp == 4) ? MEDIASUBTYPE_RGB32 : MEDIASUBTYPE_RGB24;
-    }
-    mt.bFixedSizeSamples    = TRUE;
-    mt.bTemporalCompression = FALSE;
-    mt.lSampleSize = (bpp == 0) ? (ULONG)(StrideOf(w, 1) * h * 3 / 2)
-                                : (ULONG)(StrideOf(w, bpp) * h);
-    // Mirror the reference's format type when it uses VideoInfo2: decoders and
-    // renderers that negotiated that variant expect it back, and a VideoInfo
-    // reply can be refused outright.
-    const bool useV2 = wantVideoInfo2 ||
-                       (ref && ref->formattype == FORMAT_VideoInfo2 && IsVideoInfoFormat(ref));
+    if (!dlssnr::IsValidVideoGeometry(w, h)) return;
+    const int ah = h < 0 ? -h : h;
+    mt.majortype = MEDIATYPE_Video;
+    mt.subtype = (bpp == 2) ? MEDIASUBTYPE_P010_G : (bpp == 0 ? MEDIASUBTYPE_NV12 : (bpp == 4 ? MEDIASUBTYPE_RGB32 : MEDIASUBTYPE_RGB24));
+    mt.bFixedSizeSamples = TRUE;
+    mt.lSampleSize = (bpp == 2) ? (ULONG)dlssnr::YuvPlaneBufferBytes(w, ah, true)
+                   : (bpp == 0) ? (ULONG)dlssnr::YuvPlaneBufferBytes(w, ah, false)
+                                : (ULONG)(dlssnr::StrideOf(w, bpp) * ah);
+    const bool useV2 = wantV2 || (ref && ref->formattype == FORMAT_VideoInfo2 && IsVideoInfoFormat(ref));
     mt.formattype = useV2 ? FORMAT_VideoInfo2 : FORMAT_VideoInfo;
     mt.cbFormat   = useV2 ? sizeof(VIDEOINFOHEADER2) : sizeof(VIDEOINFOHEADER);
     mt.pbFormat   = (BYTE*)CoTaskMemAlloc(mt.cbFormat);
     if (!mt.pbFormat) { mt.cbFormat = 0; return; }
     ZeroMemory(mt.pbFormat, mt.cbFormat);
-    BITMAPINFOHEADER* bmi = BitmapHeaderOf(&mt);
-    if (!bmi) { CoTaskMemFree(mt.pbFormat); mt.pbFormat = nullptr; mt.cbFormat = 0; return; }
-    // copy any reference fields first (timing, aspect, interlacing flags)
-    if (ref && IsVideoInfoFormat(ref) && ref->formattype == mt.formattype &&
-        ref->cbFormat >= mt.cbFormat) {
+    if (ref && IsVideoInfoFormat(ref) && ref->formattype == mt.formattype && ref->cbFormat >= mt.cbFormat)
         memcpy(mt.pbFormat, ref->pbFormat, mt.cbFormat);
-    }
-    bmi->biSize     = sizeof(BITMAPINFOHEADER);
-    bmi->biWidth    = w;
-    bmi->biHeight   = h;
-    bmi->biPlanes   = 1;
-    if (bpp == 0) {
-        // YUV types must carry the FOURCC so decoders/renderers recognise them.
-        bmi->biBitCount    = 12;
-        bmi->biCompression = MAKEFOURCC('N', 'V', '1', '2');
-    } else {
-        bmi->biBitCount    = (WORD)(bpp * 8);
-        bmi->biCompression = BI_RGB;
-    }
-    bmi->biSizeImage = mt.lSampleSize;
+    BITMAPINFOHEADER* bmi = BitmapHeaderOf(&mt);
+    bmi->biSize = sizeof(BITMAPINFOHEADER); bmi->biWidth = w;
+    bmi->biHeight = (bpp >= 3 && ref && BitmapHeaderOf(ref) && BitmapHeaderOf(ref)->biHeight < 0) ? -ah : ah;
+    bmi->biPlanes = 1;
+    bmi->biBitCount    = (bpp == 2) ? 24 : (bpp == 0 ? 12 : (WORD)(bpp * 8));
+    bmi->biCompression = (bpp == 2) ? MAKEFOURCC('P','0','1','0') : (bpp == 0 ? MAKEFOURCC('N','V','1','2') : BI_RGB);
+    bmi->biSizeImage   = mt.lSampleSize;
 }
-
-// Human-readable subtype, for logging and the panel.
-static const char* SubtypeName(const AM_MEDIA_TYPE* pmt) {
-    if (!pmt) return "none";
-    if (pmt->subtype == MEDIASUBTYPE_RGB24) return "RGB24";
-    if (pmt->subtype == MEDIASUBTYPE_RGB32) return "RGB32";
-    if (pmt->subtype == MEDIASUBTYPE_NV12)  return "NV12";
-    if (pmt->subtype == MEDIASUBTYPE_YV12)  return "YV12";
-    if (pmt->subtype == MEDIASUBTYPE_IYUV)  return "IYUV";
-    if (pmt->subtype == MEDIASUBTYPE_I420_G) return "I420";
+static const char* SubtypeName(const AM_MEDIA_TYPE* p) {
+    if (!p) return "none";
+    if (p->subtype == MEDIASUBTYPE_RGB24)  return "RGB24";
+    if (p->subtype == MEDIASUBTYPE_RGB32)  return "RGB32";
+    if (p->subtype == MEDIASUBTYPE_NV12)   return "NV12";
+    if (p->subtype == MEDIASUBTYPE_P010_G) return "P010";
+    if (p->subtype == MEDIASUBTYPE_YV12)   return "YV12";
+    if (p->subtype == MEDIASUBTYPE_IYUV)   return "IYUV";
+    if (p->subtype == MEDIASUBTYPE_I420_G) return "I420";
     return "other";
 }
-
-// Full description for the connection log: subtype + geometry + format type.
-static std::string DescribeType(const AM_MEDIA_TYPE* pmt) {
-    if (!pmt) return "none";
+static std::string DescribeType(const AM_MEDIA_TYPE* p) {
+    if (!p) return "none";
     char buf[160];
-    const BITMAPINFOHEADER* bmi = BitmapHeaderOf(pmt);
-    const char* fmt = (pmt->formattype == FORMAT_VideoInfo)  ? "VINFO"
-                    : (pmt->formattype == FORMAT_VideoInfo2) ? "VINFO2" : "OTHERFMT";
-    if (bmi)
-        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%s %dx%d bpp=%d fourcc=0x%08X %s cb=%lu",
-                    SubtypeName(pmt), bmi->biWidth, bmi->biHeight, bmi->biBitCount,
-                    (unsigned)bmi->biCompression, fmt, (unsigned long)pmt->cbFormat);
-    else
-        _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%s (no bmi) %s cb=%lu",
-                    SubtypeName(pmt), fmt, (unsigned long)pmt->cbFormat);
+    const BITMAPINFOHEADER* b = BitmapHeaderOf(p);
+    const char* fmt = (p->formattype == FORMAT_VideoInfo) ? "VINFO" : (p->formattype == FORMAT_VideoInfo2 ? "VINFO2" : "OTHER");
+    if (b) _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%s %dx%d bpp=%d %s", SubtypeName(p), b->biWidth, b->biHeight, b->biBitCount, fmt);
+    else   _snprintf_s(buf, sizeof(buf), _TRUNCATE, "%s (no bmi) %s", SubtypeName(p), fmt);
     return std::string(buf);
 }
-
-
 // ---------------------------------------------------------------------------
-// IEnumMediaTypes. Offers NV12 first (what players actually decode to), then the
-// packed RGB formats -- each in BOTH VideoInfo and VideoInfo2 form, because
-// graphs differ in which one they negotiate.
-// bpp encoding: 0 = NV12, 3 = RGB24, 4 = RGB32.
+// IEnumMediaTypes (overflow-safe Skip, uninitialized-slot-safe Next)
 // ---------------------------------------------------------------------------
 struct MtSpec { int bpp; bool v2; };
-static const MtSpec kPubTypes[] = {
-    { 0, false }, { 0, true },
-    { 3, false }, { 3, true },
-    { 4, false }, { 4, true },
-};
+static const MtSpec kPubTypes[] = { {2,true},{2,false},{0,true},{0,false},{3,false},{3,true},{4,false},{4,true} };
 static const int kPubTypeCount = (int)(sizeof(kPubTypes) / sizeof(kPubTypes[0]));
-
 class CEnumMediaTypes : public IEnumMediaTypes {
 public:
-    // ref may be NULL: the enumerator then publishes bare geometry, which is
-    // what a decoder asks for BEFORE anything is connected.
     CEnumMediaTypes(const AM_MEDIA_TYPE* ref, int w, int h) : m_ref(1), m_pos(0), m_count(0) {
-        for (int i = 0; i < kPubTypeCount; ++i) {
-            ZeroMemory(&m_types[i], sizeof(AM_MEDIA_TYPE));
-            MakeVideoType(m_types[i], ref, w, h, kPubTypes[i].bpp, kPubTypes[i].v2);
-            if (m_types[i].pbFormat) ++m_count;
+        for (auto& t : m_types) ZeroMemory(&t, sizeof(t));
+        if (ref && IsSupportedType(ref) && w > 0 && h > 0 && SUCCEEDED(CopyMediaType(m_types[m_count], ref))) ++m_count;
+        for (int i = 0; i < kPubTypeCount && m_count < kPubTypeCount + 1; ++i) {
+            AM_MEDIA_TYPE cand{}; MakeVideoType(cand, ref, w, h, kPubTypes[i].bpp, kPubTypes[i].v2);
+            if (!cand.pbFormat) continue;
+            if (m_count > 0 && cand.subtype == m_types[0].subtype && cand.formattype == m_types[0].formattype) { FreeMediaType(cand); continue; }
+            m_types[m_count++] = cand;
         }
     }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
@@ -1658,663 +1005,954 @@ public:
         if (riid == IID_IUnknown || riid == IID_IEnumMediaTypes) { *ppv = this; AddRef(); return S_OK; }
         *ppv = nullptr; return E_NOINTERFACE;
     }
-    STDMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_ref); }
-    STDMETHODIMP_(ULONG) Release() {
-        LONG r = InterlockedDecrement(&m_ref);
-        if (r == 0) delete this;
-        return r;
-    }
+    STDMETHODIMP_(ULONG) AddRef()  { return InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() { LONG r = InterlockedDecrement(&m_ref); if (r == 0) delete this; return r; }
     STDMETHODIMP Next(ULONG c, AM_MEDIA_TYPE** pp, ULONG* fetched) {
         if (!pp) return E_POINTER;
         ULONG n = 0;
         while (n < c && m_pos < (ULONG)m_count) {
-            // pp[] is an OUTPUT array: the caller passes room for c POINTERS and
-            // expects the callee to allocate each AM_MEDIA_TYPE. The slots arrive
-            // UNINITIALISED, so dereferencing *pp[n] writes through garbage --
-            // that was a real access violation in PotPlayer (dll+0x2FE7).
-            AM_MEDIA_TYPE* p = (AM_MEDIA_TYPE*)CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE));
+            auto* p = (AM_MEDIA_TYPE*)CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE));
             if (!p) break;
             if (FAILED(CopyMediaType(*p, &m_types[m_pos]))) { CoTaskMemFree(p); break; }
-            pp[n] = p;
-            ++n; ++m_pos;
+            pp[n++] = p; ++m_pos;
         }
         if (fetched) *fetched = n;
         return (n == c) ? S_OK : S_FALSE;
     }
-    STDMETHODIMP Skip(ULONG c) { m_pos += c; return (m_pos <= (ULONG)m_count) ? S_OK : S_FALSE; }
+    STDMETHODIMP Skip(ULONG c) {
+        // Overflow-safe: never wraps uint32 m_pos back to 0!
+        const ULONG rem = (m_pos <= (ULONG)m_count) ? ((ULONG)m_count - m_pos) : 0;
+        if (c > rem) { m_pos = (ULONG)m_count; return S_FALSE; }
+        m_pos += c; return S_OK;
+    }
     STDMETHODIMP Reset() { m_pos = 0; return S_OK; }
     STDMETHODIMP Clone(IEnumMediaTypes** pp) {
         if (!pp) return E_POINTER;
-        CEnumMediaTypes* p = new CEnumMediaTypes();
-        if (!p) return E_OUTOFMEMORY;
+        auto* p = new CEnumMediaTypes();
         p->m_pos = m_pos; p->m_count = m_count;
-        // Only copy the entries that are actually live, and zero the rest so the
-        // destructor's FreeMediaType() can never touch an uninitialised slot.
-        for (int i = 0; i < kPubTypeCount; ++i) {
-            ZeroMemory(&p->m_types[i], sizeof(AM_MEDIA_TYPE));
-            if (i < m_count) CopyMediaType(p->m_types[i], &m_types[i]);
-        }
+        for (int i = 0; i < m_count; ++i) CopyMediaType(p->m_types[i], &m_types[i]);
         *pp = p; return S_OK;
     }
 private:
-    CEnumMediaTypes() : m_ref(1), m_pos(0), m_count(0) {}
-    ~CEnumMediaTypes() { for (int i = 0; i < kPubTypeCount; ++i) FreeMediaType(m_types[i]); }
-    LONG m_ref; ULONG m_pos; int m_count;
-    AM_MEDIA_TYPE m_types[kPubTypeCount];
+    CEnumMediaTypes() : m_ref(1), m_pos(0), m_count(0) { for (auto& t : m_types) ZeroMemory(&t, sizeof(t)); }
+    ~CEnumMediaTypes() { for (auto& t : m_types) FreeMediaType(t); }
+    LONG m_ref; ULONG m_pos; int m_count; AM_MEDIA_TYPE m_types[kPubTypeCount + 1];
 };
-
+class CDlssNrFilter; class CInputPin; class COutputPin;
+static LONG g_lockCount = 0;
 // ---------------------------------------------------------------------------
-// forward decls
-// ---------------------------------------------------------------------------
-class CDlssNrFilter;
-class CInputPin;
-class COutputPin;
-
-static LONG g_lockCount = 0;   // DllCanUnloadNow() gate
-
-// ---------------------------------------------------------------------------
-// pin base: implements IPin + IUnknown once, shared by both directions
+// Pins
 // ---------------------------------------------------------------------------
 class CPinBase : public IPin {
 public:
     CPinBase(CDlssNrFilter* f, LPCWSTR name, PIN_DIRECTION dir)
         : m_ref(1), m_pFilter(f), m_pConnected(nullptr), m_dir(dir), m_mtValid(false) {
-        wcsncpy_s(m_name, _countof(m_name), name, _TRUNCATE);
-        ZeroMemory(&m_mt, sizeof(m_mt));
+        wcsncpy_s(m_name, _countof(m_name), name, _TRUNCATE); ZeroMemory(&m_mt, sizeof(m_mt));
     }
     virtual ~CPinBase() { DisconnectInternal(); }
-
-    // ---- IUnknown (single implementation; IMemInputPin is a forwarding
-    //      helper rather than a second base, which avoids the classic
-    //      ambiguous-AddRef problem when inheriting two IUnknowns) ----
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IPin) {
-            LogProbeOnce(m_name, riid, true);
-            *ppv = static_cast<IPin*>(this); AddRef(); return S_OK;
-        }
-        LogProbeOnce(m_name, riid, false);
-        *ppv = nullptr; return E_NOINTERFACE;
+        if (riid == IID_IUnknown || riid == IID_IPin) { LogProbeOnce(m_name, riid, true); *ppv = static_cast<IPin*>(this); AddRef(); return S_OK; }
+        LogProbeOnce(m_name, riid, false); *ppv = nullptr; return E_NOINTERFACE;
     }
-    STDMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_ref); }
-    STDMETHODIMP_(ULONG) Release() {
-        LONG r = InterlockedDecrement(&m_ref);
-        if (r == 0) delete this;
-        return r;
-    }
-
-    // ---- IPin ----
+    STDMETHODIMP_(ULONG) AddRef()  { return InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() { LONG r = InterlockedDecrement(&m_ref); if (r == 0) delete this; return r; }
     STDMETHODIMP Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) {
         if (!pReceivePin) return E_POINTER;
         if (m_pConnected) return VFW_E_ALREADY_CONNECTED;
-
-        // Log every attempt: when a player silently declines to insert the
-        // filter, these lines are the only way to see whether it tried at all.
-        LogRaw("Connect(%ls) pmt=%s", m_name, pmt ? DescribeType(pmt).c_str() : "(null)");
-
-        AM_MEDIA_TYPE mt;
-        ZeroMemory(&mt, sizeof(mt));
+        AM_MEDIA_TYPE mt{};
         if (pmt) {
-            if (!IsSupportedType(pmt)) {
-                LogRaw("  -> REFUSED: unsupported type");
-                return VFW_E_TYPE_NOT_ACCEPTED;
-            }
+            if (!IsSupportedType(pmt)) return VFW_E_TYPE_NOT_ACCEPTED;
             if (FAILED(CopyMediaType(mt, pmt))) return E_OUTOFMEMORY;
         } else {
-            // no type offered: propose our first supported type using whatever
-            // geometry the peer advertises
-            AM_MEDIA_TYPE peer;
-            ZeroMemory(&peer, sizeof(peer));
-            int w = 0, h = 0;
+            AM_MEDIA_TYPE peer{}; int w = 0, h = 0;
             if (pReceivePin->ConnectionMediaType(&peer) == S_OK) {
-                const BITMAPINFOHEADER* bmi = BitmapHeaderOf(&peer);
-                if (bmi) { w = bmi->biWidth; h = bmi->biHeight; if (h < 0) h = -h; }
+                if (const auto* b = BitmapHeaderOf(&peer)) { w = b->biWidth; h = b->biHeight < 0 ? -b->biHeight : b->biHeight; }
             }
             FreeMediaType(peer);
-            LogRaw("  (no type offered; peer geometry %dx%d)", w, h);
-            if (w <= 0 || h <= 0) return VFW_E_TYPE_NOT_ACCEPTED;
+            if (!dlssnr::IsValidVideoGeometry(w, h)) return VFW_E_TYPE_NOT_ACCEPTED;
             MakeVideoType(mt, nullptr, w, h, 3);
             if (!mt.pbFormat) return E_OUTOFMEMORY;
         }
-
         HRESULT hr = pReceivePin->ReceiveConnection(static_cast<IPin*>(this), &mt);
         if (FAILED(hr)) { FreeMediaType(mt); return hr; }
-
-        m_pConnected = pReceivePin;
-        m_pConnected->AddRef();
-        FreeMediaType(m_mt);
-        CopyMediaType(m_mt, &mt);
-        m_mtValid = true;
-        FreeMediaType(mt);
-
-        OnConnected();
-        return S_OK;
+        m_pConnected = pReceivePin; m_pConnected->AddRef();
+        FreeMediaType(m_mt); CopyMediaType(m_mt, &mt); m_mtValid = true; FreeMediaType(mt);
+        OnConnected(); return S_OK;
     }
-
     STDMETHODIMP ReceiveConnection(IPin* pConnector, const AM_MEDIA_TYPE* pmt) {
         if (!pConnector || !pmt) return E_POINTER;
-        LogRaw("ReceiveConnection(%ls) <- %s", m_name, DescribeType(pmt).c_str());
-        if (m_pConnected) { LogRaw("  -> REFUSED: already connected"); return VFW_E_ALREADY_CONNECTED; }
-        if (!IsSupportedType(pmt)) { LogRaw("  -> REFUSED: unsupported type"); return VFW_E_TYPE_NOT_ACCEPTED; }
-        m_pConnected = pConnector;
-        m_pConnected->AddRef();
+        if (!IsSupportedType(pmt)) return VFW_E_TYPE_NOT_ACCEPTED;
+        if (m_pConnected && m_pConnected != pConnector) return VFW_E_ALREADY_CONNECTED;
+        if (!m_pConnected) { m_pConnected = pConnector; m_pConnected->AddRef(); }
         FreeMediaType(m_mt);
         if (FAILED(CopyMediaType(m_mt, pmt))) { m_mtValid = false; return E_OUTOFMEMORY; }
-        m_mtValid = true;
-        OnConnected();
-        LogRaw("  -> ACCEPTED");
-        return S_OK;
+        m_mtValid = true; OnConnected(); return S_OK;
     }
-
-    void DisconnectInternal() {
-        if (m_pConnected) { m_pConnected->Release(); m_pConnected = nullptr; }
+    bool UpdateMediaType(const AM_MEDIA_TYPE* pmt) {
+        if (!pmt || !IsSupportedType(pmt)) return false;
         FreeMediaType(m_mt);
-        m_mtValid = false;
-        OnDisconnected();
+        if (FAILED(CopyMediaType(m_mt, pmt))) { m_mtValid = false; return false; }
+        m_mtValid = true; return true;
     }
-
+    void DisconnectInternal() { if (m_pConnected) { m_pConnected->Release(); m_pConnected = nullptr; } FreeMediaType(m_mt); m_mtValid = false; OnDisconnected(); }
     STDMETHODIMP Disconnect() { DisconnectInternal(); return S_OK; }
-
-    STDMETHODIMP ConnectedTo(IPin** pp) {
-        if (!pp) return E_POINTER;
-        if (!m_pConnected) { *pp = nullptr; return VFW_E_NOT_CONNECTED; }
-        *pp = m_pConnected; m_pConnected->AddRef(); return S_OK;
-    }
-
-    STDMETHODIMP ConnectionMediaType(AM_MEDIA_TYPE* pmt) {
-        if (!pmt) return E_POINTER;
-        if (!m_mtValid) { ZeroMemory(pmt, sizeof(*pmt)); return VFW_E_NOT_CONNECTED; }
-        return CopyMediaType(*pmt, &m_mt);
-    }
-
+    STDMETHODIMP ConnectedTo(IPin** pp) { if (!pp) return E_POINTER; if (!m_pConnected) { *pp = nullptr; return VFW_E_NOT_CONNECTED; } *pp = m_pConnected; m_pConnected->AddRef(); return S_OK; }
+    STDMETHODIMP ConnectionMediaType(AM_MEDIA_TYPE* pmt) { if (!pmt) return E_POINTER; if (!m_mtValid) { ZeroMemory(pmt, sizeof(*pmt)); return VFW_E_NOT_CONNECTED; } return CopyMediaType(*pmt, &m_mt); }
     STDMETHODIMP QueryPinInfo(PIN_INFO* pInfo) {
         if (!pInfo) return E_POINTER;
-        // m_pFilter is a raw back-pointer: the graph can hold a pin reference
-        // past the filter's lifetime, so never touch it unguarded.
-        pInfo->pFilter = (IBaseFilter*)m_pFilter;
-        if (pInfo->pFilter) pInfo->pFilter->AddRef();
-        pInfo->dir = m_dir;
-        wcsncpy_s(pInfo->achName, _countof(pInfo->achName), m_name, _TRUNCATE);
-        return S_OK;
+        pInfo->pFilter = (IBaseFilter*)m_pFilter; if (pInfo->pFilter) pInfo->pFilter->AddRef();
+        pInfo->dir = m_dir; wcsncpy_s(pInfo->achName, _countof(pInfo->achName), m_name, _TRUNCATE); return S_OK;
     }
-
     STDMETHODIMP QueryDirection(PIN_DIRECTION* p) { if (!p) return E_POINTER; *p = m_dir; return S_OK; }
     STDMETHODIMP QueryId(LPWSTR* Id) {
         if (!Id) return E_POINTER;
         size_t n = (wcslen(m_name) + 1) * sizeof(wchar_t);
-        *Id = (LPWSTR)CoTaskMemAlloc(n);
-        if (!*Id) return E_OUTOFMEMORY;
-        memcpy(*Id, m_name, n);
-        return S_OK;
+        *Id = (LPWSTR)CoTaskMemAlloc(n); if (!*Id) return E_OUTOFMEMORY;
+        memcpy(*Id, m_name, n); return S_OK;
     }
-    STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE* pmt) {
-        // Logged because a graph builder may probe with this instead of trying a
-        // connection; a silent S_FALSE here is a common reason a filter is never
-        // inserted.
-        const bool ok = IsSupportedType(pmt);
-        LogRaw("QueryAccept(%ls) %s -> %s", m_name,
-               pmt ? DescribeType(pmt).c_str() : "(null)", ok ? "S_OK" : "S_FALSE");
-        return ok ? S_OK : S_FALSE;
-    }
-    STDMETHODIMP QueryInternalConnections(IPin** apPin, ULONG* nPin) {
-        (void)apPin; if (nPin) *nPin = 0;
-        return E_NOTIMPL;
-    }
+    STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE* pmt) { return IsSupportedType(pmt) ? S_OK : S_FALSE; }
+    STDMETHODIMP QueryInternalConnections(IPin**, ULONG* n) { if (n) *n = 0; return E_NOTIMPL; }
     STDMETHODIMP EndOfStream() { return OnEndOfStream(); }
     STDMETHODIMP BeginFlush()  { return OnBeginFlush(); }
     STDMETHODIMP EndFlush()    { return OnEndFlush(); }
-    STDMETHODIMP NewSegment(REFERENCE_TIME tStart, REFERENCE_TIME tStop, double rate) {
-        return OnNewSegment(tStart, tStop, rate);
-    }
-
-    // hooks
+    STDMETHODIMP NewSegment(REFERENCE_TIME s, REFERENCE_TIME e, double r) { return OnNewSegment(s, e, r); }
     virtual void    OnConnected() {}
     virtual void    OnDisconnected() {}
     virtual HRESULT OnEndOfStream() { return S_OK; }
     virtual HRESULT OnBeginFlush()  { return S_OK; }
     virtual HRESULT OnEndFlush()    { return S_OK; }
     virtual HRESULT OnNewSegment(REFERENCE_TIME, REFERENCE_TIME, double) { return S_OK; }
-
-    // The negotiated type, or null if none. VIRTUAL because the output pin of a
-    // transform filter must never hold a stale copy: its type is by definition
-    // the input pin's type, so it derives it on demand (see COutputPin).
     virtual const AM_MEDIA_TYPE* MediaType() const { return m_mtValid ? &m_mt : nullptr; }
-    IPin*   Connected()  const { return m_pConnected; }
-    LPCWSTR Name()       const { return m_name; }
-
-    // A transform filter's output type IS its input type. The output pin starts
-    // out with no negotiated type of its own, so it adopts whatever the input
-    // pin agreed to (called from the filter once the input connects).
-    void AdoptType(const AM_MEDIA_TYPE* src) {
-        FreeMediaType(m_mt);
-        if (src && SUCCEEDED(CopyMediaType(m_mt, src))) m_mtValid = true;
-        else m_mtValid = false;
-    }
-
-    // Called by the filter's destructor. Pins are refcounted and the graph may
-    // outlive the filter, so drop the raw back-pointer to make any later call
-    // fail cleanly instead of dereferencing freed memory.
-    void Orphan() { m_pFilter = nullptr; }
-
+    IPin* Connected() const { return m_pConnected; }
+    void  Orphan()          { m_pFilter = nullptr; }
 protected:
-    LONG          m_ref;
-    CDlssNrFilter* m_pFilter;
-    IPin*         m_pConnected;
-    PIN_DIRECTION m_dir;
-    AM_MEDIA_TYPE m_mt;
-    bool          m_mtValid;
-    wchar_t       m_name[128];
+    LONG m_ref; CDlssNrFilter* m_pFilter; IPin* m_pConnected; PIN_DIRECTION m_dir;
+    AM_MEDIA_TYPE m_mt; bool m_mtValid; wchar_t m_name[128];
 };
-
-// ---------------------------------------------------------------------------
-// input pin: IPin + a forwarding IMemInputPin
-// ---------------------------------------------------------------------------
-class CInputPin;
-
+// Forwarding IMemInputPin that delegates IUnknown to its owning CInputPin:
+// satisfies COM identity/symmetry (IPin <-> IMemInputPin) and prevents UAF / member-delete!
 class CInputMemInputPin : public IMemInputPin {
 public:
-    CInputMemInputPin(CInputPin* owner) : m_ref(1), m_owner(owner) {}
+    explicit CInputMemInputPin(CInputPin* owner) : m_owner(owner) {}
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv);
-    STDMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_ref); }
-    STDMETHODIMP_(ULONG) Release() {
-        LONG r = InterlockedDecrement(&m_ref);
-        if (r == 0) delete this;
-        return r;
-    }
-    STDMETHODIMP GetAllocator(IMemAllocator** pp);
-    STDMETHODIMP NotifyAllocator(IMemAllocator* pAlloc, BOOL bReadOnly);
-    STDMETHODIMP GetAllocatorRequirements(ALLOCATOR_PROPERTIES* p);
+    STDMETHODIMP_(ULONG) AddRef();
+    STDMETHODIMP_(ULONG) Release();
+    STDMETHODIMP GetAllocator(IMemAllocator** pp) { if (!pp) return E_POINTER; *pp = nullptr; return VFW_E_NOT_CONNECTED; }
+    STDMETHODIMP NotifyAllocator(IMemAllocator* a, BOOL);
+    STDMETHODIMP GetAllocatorRequirements(ALLOCATOR_PROPERTIES*) { return E_NOTIMPL; }
     STDMETHODIMP Receive(IMediaSample* pSample);
     STDMETHODIMP ReceiveMultiple(IMediaSample** pSamples, long n, long* nProcessed);
-    STDMETHODIMP ReceiveCanBlock();
+    STDMETHODIMP ReceiveCanBlock() { return S_OK; }
 private:
-    LONG m_ref;
     CInputPin* m_owner;
 };
-
 class CInputPin : public CPinBase {
 public:
-    CInputPin(CDlssNrFilter* f) : CPinBase(f, L"Input", PINDIR_INPUT), m_memIn(this) {}
-
-    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
+    explicit CInputPin(CDlssNrFilter* f) : CPinBase(f, L"Input", PINDIR_INPUT), m_memIn(this) {}
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override {
         if (!ppv) return E_POINTER;
-        if (riid == IID_IMemInputPin) {
-            LogProbeOnce("Input", riid, true);
-            *ppv = &m_memIn; m_memIn.AddRef(); return S_OK;
-        }
+        if (riid == IID_IMemInputPin) { LogProbeOnce(m_name, riid, true); *ppv = &m_memIn; AddRef(); return S_OK; }
         return CPinBase::QueryInterface(riid, ppv);
     }
-
-    STDMETHODIMP EnumMediaTypes(IEnumMediaTypes** pp) {
+    STDMETHODIMP EnumMediaTypes(IEnumMediaTypes** pp) override {
         if (!pp) return E_POINTER;
-        // Enumerating must SUCCEED even before anything is connected (a decoder
-        // asks first; returning VFW_E_NOT_CONNECTED made PotPlayer give up).
-        // But it must not fabricate a geometry either -- an empty list is the
-        // honest answer, and the builder will ask again after the upstream side
-        // has settled on a real size.
-        int w = 0, h = 0;
-        Geometry(&w, &h);
-        LogRaw("EnumMediaTypes(%ls) geometry=%dx%d -> %d types",
-               m_name, w, h, (w > 0 && h > 0) ? kPubTypeCount : 0);
+        int w = 0, h = 0; Geometry(&w, &h);
         *pp = new CEnumMediaTypes(MediaType(), w, h);
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
-
-    // Receive() is where the engine is driven; implemented on the filter.
     HRESULT DoReceive(IMediaSample* pSample);
-
-    void Geometry(int* w, int* h) {
-        const AM_MEDIA_TYPE* mt = MediaType();
-        const BITMAPINFOHEADER* bmi = mt ? BitmapHeaderOf(mt) : nullptr;
-        if (bmi) {
-            *w = bmi->biWidth;
-            *h = bmi->biHeight;
-            if (*h < 0) *h = -*h;                 // negative = top-down
-        } else { *w = 0; *h = 0; }
+    void Geometry(int* w, int* h) const {
+        const auto* b = MediaType() ? BitmapHeaderOf(MediaType()) : nullptr;
+        if (b) { *w = b->biWidth; *h = b->biHeight < 0 ? -b->biHeight : b->biHeight; } else { *w = *h = 0; }
     }
-
-    IMemAllocator* Allocator() { return m_pAlloc; }
-    void SetAllocator(IMemAllocator* a) {
-        if (m_pAlloc) m_pAlloc->Release();
-        m_pAlloc = a;
-        if (m_pAlloc) m_pAlloc->AddRef();
-    }
-
-    // overrides (defined after CDlssNrFilter, hence re-declared here)
+    void SetAllocator(IMemAllocator* a) { if (m_pAlloc) m_pAlloc->Release(); m_pAlloc = a; if (m_pAlloc) m_pAlloc->AddRef(); }
     void    OnConnected() override;
     void    OnDisconnected() override;
+    HRESULT OnEndOfStream() override;
     HRESULT OnBeginFlush() override;
     HRESULT OnEndFlush() override;
     HRESULT OnNewSegment(REFERENCE_TIME, REFERENCE_TIME, double) override;
-
 private:
     CInputMemInputPin m_memIn;
     IMemAllocator*    m_pAlloc = nullptr;
 };
-
-STDMETHODIMP CInputMemInputPin::QueryInterface(REFIID riid, void** ppv) {
-    if (!ppv) return E_POINTER;
-    if (riid == IID_IUnknown || riid == IID_IMemInputPin) { *ppv = this; AddRef(); return S_OK; }
-    *ppv = nullptr; return E_NOINTERFACE;
+STDMETHODIMP CInputMemInputPin::QueryInterface(REFIID riid, void** ppv) { return m_owner->QueryInterface(riid, ppv); }
+STDMETHODIMP_(ULONG) CInputMemInputPin::AddRef()  { return m_owner->AddRef(); }
+STDMETHODIMP_(ULONG) CInputMemInputPin::Release() { return m_owner->Release(); }
+STDMETHODIMP CInputMemInputPin::NotifyAllocator(IMemAllocator* a, BOOL) { m_owner->SetAllocator(a); return S_OK; }
+STDMETHODIMP CInputMemInputPin::Receive(IMediaSample* p) { return m_owner->DoReceive(p); }
+STDMETHODIMP CInputMemInputPin::ReceiveMultiple(IMediaSample** ps, long n, long* done) {
+    if (!ps || !done) return E_POINTER;
+    HRESULT hr = S_OK; long i = 0;
+    for (; i < n; ++i) { hr = m_owner->DoReceive(ps[i]); if (FAILED(hr)) break; }
+    *done = i; return hr;
 }
-STDMETHODIMP CInputMemInputPin::GetAllocator(IMemAllocator** pp) {
-    if (!pp) return E_POINTER;
-    *pp = nullptr;
-    return VFW_E_NOT_CONNECTED;      // upstream provides the allocator
-}
-STDMETHODIMP CInputMemInputPin::NotifyAllocator(IMemAllocator* pAlloc, BOOL) {
-    m_owner->SetAllocator(pAlloc);
-    return S_OK;
-}
-STDMETHODIMP CInputMemInputPin::GetAllocatorRequirements(ALLOCATOR_PROPERTIES* p) {
-    (void)p; return E_NOTIMPL;
-}
-STDMETHODIMP CInputMemInputPin::Receive(IMediaSample* pSample) {
-    return m_owner->DoReceive(pSample);
-}
-STDMETHODIMP CInputMemInputPin::ReceiveMultiple(IMediaSample** pSamples, long n, long* nProcessed) {
-    if (!pSamples || !nProcessed) return E_POINTER;
-    HRESULT hr = S_OK;
-    long i = 0;
-    for (; i < n; ++i) {
-        hr = m_owner->DoReceive(pSamples[i]);
-        if (FAILED(hr)) break;
-    }
-    *nProcessed = i;
-    return hr;
-}
-STDMETHODIMP CInputMemInputPin::ReceiveCanBlock() { return S_OK; }   // we do block
-
-// ---------------------------------------------------------------------------
-// output pin
-// ---------------------------------------------------------------------------
 class COutputPin : public CPinBase {
 public:
-    COutputPin(CDlssNrFilter* f) : CPinBase(f, L"Output", PINDIR_OUTPUT) {}
-
-    // A transform filter's output type IS its input type, so derive it on every
-    // query instead of caching a copy.
-    //
-    // Caching was the cause of a long-standing failure in BOTH PotPlayer and
-    // MPC-BE. A player probes the graph by repeatedly disconnecting and
-    // reconnecting the input pin; each teardown went through
-    // CPinBase::DisconnectInternal(), which invalidates the pin's stored media
-    // type. A player that then asked the OUTPUT pin what it offered got "nothing"
-    // and removed the filter from the graph without ever calling Connect() on
-    // it. The field log showed exactly that transition:
-    //     EnumMediaTypes(Output) geometry=1920x1440 hasType=1 -> 6 types
-    //     ... player disconnects/reconnects the input ...
-    //     EnumMediaTypes(Output) geometry=0x0     hasType=0 -> 0 types
-    //     <filter removed>
-    // Defined out of line below (CDlssNrFilter is incomplete here).
+    explicit COutputPin(CDlssNrFilter* f) : CPinBase(f, L"Output", PINDIR_OUTPUT) {}
+    ~COutputPin() override { OnDisconnected(); }
+    void OnDisconnected() override {
+        if (m_pSink)  { m_pSink->Release();  m_pSink  = nullptr; }
+        if (m_pAlloc) { m_pAlloc->Release(); m_pAlloc = nullptr; }
+        m_allocBufs = 0; m_outStridePx = 0;
+    }
     const AM_MEDIA_TYPE* MediaType() const override;
-
-    // Also overridden for the same reason: the base implementation reports
-    // VFW_E_NOT_CONNECTED whenever the pin's own cached copy is invalid, which
-    // is exactly the state a player's probe leaves it in.
     STDMETHODIMP ConnectionMediaType(AM_MEDIA_TYPE* pmt) override {
         if (!pmt) return E_POINTER;
-        const AM_MEDIA_TYPE* mt = MediaType();
+        const auto* mt = MediaType();
         if (!mt) { ZeroMemory(pmt, sizeof(*pmt)); return VFW_E_NOT_CONNECTED; }
         return CopyMediaType(*pmt, mt);
     }
-
-    STDMETHODIMP EnumMediaTypes(IEnumMediaTypes** pp) {
+    STDMETHODIMP EnumMediaTypes(IEnumMediaTypes** pp) override {
         if (!pp) return E_POINTER;
-        // Same rule as the input pin: succeed without a prior connection, and do
-        // NOT invent geometry. Before the input connects the honest answer is an
-        // empty list.
-        int w = 0, h = 0;
-        Geometry(&w, &h);
-        const AM_MEDIA_TYPE* mt = MediaType();
-        // Logged on the OUTPUT too: if this reports 0 types after the input is
-        // connected, a graph builder has nothing to match and gives up WITHOUT
-        // ever calling Connect() -- which is exactly the observed symptom.
-        LogRaw("EnumMediaTypes(%ls) geometry=%dx%d hasType=%d -> %d types",
-               m_name, w, h, mt ? 1 : 0, (w > 0 && h > 0) ? kPubTypeCount : 0);
-        *pp = new CEnumMediaTypes(mt, w, h);
+        int w = 0, h = 0; Geometry(&w, &h);
+        *pp = new CEnumMediaTypes(MediaType(), w, h);
         return *pp ? S_OK : E_OUTOFMEMORY;
     }
-
-    // Only offer exactly what the input agreed to: geometry and pixel format
-    // must match, otherwise the engine's output would be the wrong shape.
-    // NOTE: a NULL pmt means "you pick", which is a normal DirectShow call --
-    // rejecting it breaks every downstream connection.
-    STDMETHODIMP Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) {
-        // EVERY exit path is logged. The earlier version returned before any
-        // logging, so a rejection here was invisible and the filter looked like
-        // it simply vanished from the graph.
-        const AM_MEDIA_TYPE* mine = MediaType();
-        LogRaw("OUTPUT Connect: mine=%s offered=%s",
-               mine ? DescribeType(mine).c_str() : "(none)",
-               pmt ? DescribeType(pmt).c_str() : "(null)");
-        if (!mine) {
-            LogRaw("  -> REFUSED: output has no type (input not connected yet?)");
-            return VFW_E_NOT_CONNECTED;
+    STDMETHODIMP Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* pmt) override {
+        const auto* mine = MediaType();
+        if (!mine) return VFW_E_NOT_CONNECTED;
+        if (pmt && !SameShape(pmt, mine)) return VFW_E_TYPE_NOT_ACCEPTED;
+        m_outStridePx = 0;
+        HRESULT hr = CPinBase::Connect(pReceivePin, pmt ? pmt : mine);
+        if (hr == VFW_E_TYPE_NOT_ACCEPTED && !pmt && mine->formattype == FORMAT_VideoInfo2) {
+            // Fallback for legacy renderers (VMR7/Overlay) that reject VIDEOINFOHEADER2.
+            int w = 0, h = 0; Geometry(&w, &h);
+            const int bppCode = IsP010Type(mine) ? 2 : (IsNv12Type(mine) ? 0 : BytesPerPixel(mine));
+            AM_MEDIA_TYPE v1{}; MakeVideoType(v1, nullptr, w, h, bppCode, false);
+            if (v1.pbFormat) { hr = CPinBase::Connect(pReceivePin, &v1); FreeMediaType(v1); }
         }
-        if (pmt && !SameShape(pmt, mine)) {
-            LogRaw("  -> REFUSED: shape mismatch");
-            return VFW_E_TYPE_NOT_ACCEPTED;
-        }
-        HRESULT hr = CPinBase::Connect(pReceivePin, mine);
-        LogRaw("  CPinBase::Connect -> 0x%08X", (unsigned)hr);
         if (SUCCEEDED(hr)) {
             hr = DecideAllocator(pReceivePin);
-            LogRaw("  DecideAllocator -> 0x%08X", (unsigned)hr);
+            if (FAILED(hr)) { pReceivePin->Disconnect(); DisconnectInternal(); }
         }
+        LogRaw("output: Connect(%s) -> 0x%08X (allocBufs=%d)", DescribeType(mine).c_str(), (unsigned)hr, m_allocBufs);
         return hr;
     }
-
-    STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE* pmt) {
-        const AM_MEDIA_TYPE* mine = MediaType();
-        if (!mine) return S_FALSE;
-        return SameShape(pmt, mine) ? S_OK : S_FALSE;
+    STDMETHODIMP QueryAccept(const AM_MEDIA_TYPE* pmt) override {
+        const auto* mine = MediaType();
+        return (mine && SameShape(pmt, mine)) ? S_OK : S_FALSE;
     }
-
-    STDMETHODIMP EndOfStream() {
-        // Forward downstream. (Do NOT fabricate a null sample into the sink's
-        // Receive: Receive(nullptr) is a crash, not an end-of-stream signal.)
-        return m_pConnected ? m_pConnected->EndOfStream() : S_OK;
-    }
-    STDMETHODIMP BeginFlush() { return m_pConnected ? m_pConnected->BeginFlush() : S_OK; }
-    STDMETHODIMP EndFlush()   { return m_pConnected ? m_pConnected->EndFlush()   : S_OK; }
-    // A transform filter has to pass the segment through; before this the
-    // renderer never saw one at all.
-    STDMETHODIMP NewSegment(REFERENCE_TIME tStart, REFERENCE_TIME tStop, double rate) {
-        return m_pConnected ? m_pConnected->NewSegment(tStart, tStop, rate) : S_OK;
-    }
-
+    STDMETHODIMP EndOfStream() override { return m_pConnected ? m_pConnected->EndOfStream() : S_OK; }
+    STDMETHODIMP BeginFlush()  override { return m_pConnected ? m_pConnected->BeginFlush()  : S_OK; }
+    STDMETHODIMP EndFlush()    override { return m_pConnected ? m_pConnected->EndFlush()    : S_OK; }
+    STDMETHODIMP NewSegment(REFERENCE_TIME s, REFERENCE_TIME e, double r) override { return m_pConnected ? m_pConnected->NewSegment(s, e, r) : S_OK; }
     IMemAllocator* Allocator() { return m_pAlloc; }
-
-    void Geometry(int* w, int* h) {
-        const AM_MEDIA_TYPE* mt = MediaType();
-        const BITMAPINFOHEADER* bmi = mt ? BitmapHeaderOf(mt) : nullptr;
-        if (bmi) {
-            *w = bmi->biWidth;
-            *h = bmi->biHeight;
-            if (*h < 0) *h = -*h;
-        } else { *w = 0; *h = 0; }
+    IMemInputPin*  Sink() const { return m_pSink; }
+    int            AllocBuffers() const { return m_allocBufs; }
+    int            OutStridePx() const  { return m_outStridePx; }
+    void           SetOutStridePx(int px) { m_outStridePx = px; }
+    void Geometry(int* w, int* h) const {
+        const auto* b = MediaType() ? BitmapHeaderOf(MediaType()) : nullptr;
+        if (b) { *w = b->biWidth; *h = b->biHeight < 0 ? -b->biHeight : b->biHeight; } else { *w = *h = 0; }
     }
-
 private:
+    static void SrcRectDims(const AM_MEDIA_TYPE* mt, int* rcW, int* rcH) {
+        *rcW = *rcH = 0;
+        if (!mt || !mt->pbFormat) return;
+        const RECT* r = nullptr;
+        if (mt->formattype == FORMAT_VideoInfo  && mt->cbFormat >= sizeof(VIDEOINFOHEADER))  r = &((const VIDEOINFOHEADER*)mt->pbFormat)->rcSource;
+        if (mt->formattype == FORMAT_VideoInfo2 && mt->cbFormat >= sizeof(VIDEOINFOHEADER2)) r = &((const VIDEOINFOHEADER2*)mt->pbFormat)->rcSource;
+        if (r && r->right > r->left && r->bottom > r->top) { *rcW = r->right - r->left; *rcH = r->bottom - r->top; }
+    }
     static bool SameShape(const AM_MEDIA_TYPE* a, const AM_MEDIA_TYPE* b) {
-        if (!IsSupportedType(a)) return false;
-        if (a->subtype != b->subtype) return false;
-        const BITMAPINFOHEADER* ba = BitmapHeaderOf(a);
-        const BITMAPINFOHEADER* bb = BitmapHeaderOf(b);
+        if (!IsSupportedType(a) || a->subtype != b->subtype) return false;
+        const auto* ba = BitmapHeaderOf(a), * bb = BitmapHeaderOf(b);
         if (!ba || !bb) return false;
-        return ba->biWidth  == bb->biWidth &&
-               ba->biHeight == bb->biHeight;
+        int rcW = 0, rcH = 0; SrcRectDims(a, &rcW, &rcH);
+        return dlssnr::MatchOutputShape(bb->biWidth, bb->biHeight, IsYuvType(b), ba->biWidth, ba->biHeight, rcW, rcH);
     }
-
-    // Use the downstream renderer's allocator when it offers one, otherwise
-    // create the stock one. Either way the samples are ours to fill.
-    HRESULT DecideAllocator(IPin* pDownstream) {
+    HRESULT TryConfigureAlloc(IMemInputPin* pIn, IMemAllocator* pAlloc, long need, const ALLOCATOR_PROPERTIES& downProp,
+                              bool isDown, int* outBufs) {
+        const int want[] = { downProp.cBuffers > 6 ? (int)downProp.cBuffers : 6, 4, 2, 1 };
+        ALLOCATOR_PROPERTIES act{};
+        HRESULT hr = E_FAIL;
+        for (int cb : want) {
+            ALLOCATOR_PROPERTIES req{ cb, downProp.cbBuffer > need ? downProp.cbBuffer : need,
+                                      downProp.cbAlign > 1 ? downProp.cbAlign : 1, downProp.cbPrefix };
+            hr = pAlloc->SetProperties(&req, &act);
+            if (SUCCEEDED(hr) && act.cBuffers > 0 && act.cbBuffer >= need) break;
+            if (!isDown) break;
+        }
+        if (FAILED(hr) || act.cBuffers <= 0) return FAILED(hr) ? hr : E_FAIL;
+        hr = pIn->NotifyAllocator(pAlloc, FALSE);
+        if (FAILED(hr)) return hr;
+        hr = pAlloc->Commit();
+        if (FAILED(hr)) return hr;
+        *outBufs = (int)act.cBuffers;
+        return S_OK;
+    }
+    HRESULT DecideAllocator(IPin* pDown) {
         IMemInputPin* pIn = nullptr;
-        HRESULT hr = pDownstream->QueryInterface(IID_IMemInputPin, (void**)&pIn);
-        if (FAILED(hr)) { LogRaw("  Alloc: no IMemInputPin 0x%08X", (unsigned)hr); return hr; }
-
-        const AM_MEDIA_TYPE* mt = MediaType();
-        int w = 0, h = 0;
-        Geometry(&w, &h);
-        if (w <= 0 || h <= 0) {
-            // Never invent geometry here: this runs AFTER a type was negotiated,
-            // so a missing size means the connection state is broken. Failing is
-            // far better than allocating the wrong buffer size.
-            LogRaw("DecideAllocator: no negotiated geometry, refusing");
-            pIn->Release();
-            return VFW_E_INVALIDMEDIATYPE;
+        HRESULT hr = pDown->QueryInterface(IID_IMemInputPin, (void**)&pIn);
+        if (FAILED(hr)) return hr;
+        int w = 0, h = 0; Geometry(&w, &h);
+        if (!dlssnr::IsValidVideoGeometry(w, h)) { pIn->Release(); return VFW_E_INVALIDMEDIATYPE; }
+        const long need = SampleSizeOf(MediaType(), w, h);
+        ALLOCATOR_PROPERTIES downProp{}; pIn->GetAllocatorRequirements(&downProp);
+        IMemAllocator* pAlloc = nullptr; int bufs = 0;
+        // Try downstream renderer allocator FIRST (required by EVR / VMR9 / VMR7 / Built-in D3D11).
+        if (SUCCEEDED(pIn->GetAllocator(&pAlloc)) && pAlloc) {
+            hr = TryConfigureAlloc(pIn, pAlloc, need, downProp, true, &bufs);
+            if (FAILED(hr)) { pAlloc->Release(); pAlloc = nullptr; }
         }
-        const long need = SampleSizeOf(mt, w, h);
-
-        // Allocator policy, which is what the output connection hinges on.
-        //
-        // DirectShow's contract for a transform filter: the UPSTREAM side
-        // supplies the allocator, and it tells the downstream pin about it via
-        // NotifyAllocator(). The renderer's own allocator is only meant to be
-        // used when the downstream ping explicitly offers one and the upstream
-        // agrees -- and EVR's allocator reports cbBuffer = 0 before it is
-        // committed, then rejects SetProperties() with E_FAIL (0x80004005).
-        // That rejection is exactly what broke the connection.
-        //
-        // So: always create and own our allocator. That is the documented
-        // behaviour for a filter that produces its own output, and it avoids
-        // fighting the renderer over a layout it has not committed yet.
-        IMemAllocator* pAlloc = nullptr;
-        hr = CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER,
-                              IID_IMemAllocator, (void**)&pAlloc);
-        LogRaw("  Alloc: created own MemoryAllocator 0x%08X", (unsigned)hr);
-        if (FAILED(hr)) { pIn->Release(); return hr; }
-
-        ALLOCATOR_PROPERTIES req, act;
-        ZeroMemory(&req, sizeof(req));
-        req.cBuffers = 3;
-        req.cbBuffer = need;
-        req.cbAlign  = 1;
-        req.cbPrefix = 0;
-
-        hr = pAlloc->SetProperties(&req, &act);
-        LogRaw("  Alloc: SetProperties(%ld bufs, %ld bytes, align %ld) -> 0x%08X",
-               req.cBuffers, req.cbBuffer, req.cbAlign, (unsigned)hr);
-        if (SUCCEEDED(hr)) hr = pAlloc->Commit();
-        LogRaw("  Alloc: Commit -> 0x%08X", (unsigned)hr);
-
-        if (SUCCEEDED(hr)) {
-            pIn->NotifyAllocator(pAlloc, FALSE);
-            if (m_pAlloc) m_pAlloc->Release();
-            m_pAlloc = pAlloc;                 // keep our reference
-        } else if (pAlloc) {
-            pAlloc->Release();
+        if (!pAlloc) {
+            hr = CoCreateInstance(CLSID_MemoryAllocator, nullptr, CLSCTX_INPROC_SERVER, IID_IMemAllocator, (void**)&pAlloc);
+            if (SUCCEEDED(hr) && pAlloc) {
+                hr = TryConfigureAlloc(pIn, pAlloc, need, downProp, false, &bufs);
+                if (FAILED(hr)) { pAlloc->Release(); pAlloc = nullptr; }
+            }
         }
-        pIn->Release();
-        return hr;
+        if (SUCCEEDED(hr) && pAlloc) {
+            if (m_pAlloc) m_pAlloc->Release(); m_pAlloc = pAlloc; m_allocBufs = bufs;
+            if (m_pSink)  m_pSink->Release();  m_pSink  = pIn;    m_pSink->AddRef();
+        }
+        pIn->Release(); return hr;
     }
-
     IMemAllocator* m_pAlloc = nullptr;
+    IMemInputPin*  m_pSink  = nullptr;
+    int            m_allocBufs   = 0;
+    int            m_outStridePx = 0;
 };
-
 // ---------------------------------------------------------------------------
-// the filter
+// CDlssNrFilter (with 2-slot asynchronous GPU delivery pipeline)
 // ---------------------------------------------------------------------------
 class CDlssNrFilter : public IBaseFilter, public ISpecifyPropertyPages {
 public:
-    CDlssNrFilter() : m_ref(1), m_state(State_Stopped), m_pGraph(nullptr), m_pClock(nullptr),
-                      m_engine(Engine::Instance()), m_needReset(true),
-                      m_scratchIn(nullptr), m_scratchOut(nullptr),
-                      m_scratchCap(0), m_lastType{}, m_hasLastType(false) {
-        // A new instance means another file/graph: allow a fresh init attempt
-        // even if the previous file's engine gave up.
+    CDlssNrFilter() : m_engine(Engine::Instance()) {
         m_engine.NewSession();
         InitializeCriticalSection(&m_streamCs);
-        m_streamCsInit = true;
-        // The panel pushes a refresh here the moment a parameter is applied, so
-        // there is no polling at all: a paused graph has no frames and an edit
-        // made while paused is the only thing that needs to repaint the picture.
         DlssNrAddRefreshSink(&CDlssNrFilter::RefreshThunk, this);
+        DlssNrAddGraphSink(&CDlssNrFilter::GraphActionThunk, this);
         m_in  = new CInputPin(this);
         m_out = new COutputPin(this);
         m_cfg = ReadConfig();
-        // The engine is process-wide, so it is seeded from the ini exactly once
-        // and afterwards its live options are authoritative -- that is what lets
-        // the control panel toggle the master switch mid-playback.
         m_engine.SeedOptionsOnce(m_cfg);
         if (g_shared) m_lastSeq = g_shared->reqSeq;
-        LogRaw("filter: created; config enabled=%d layers=%d dropframes=%d "
-               "maxlagms=%d procscale=%d%% (enabled=%d)",
-               m_cfg.enabled ? 1 : 0, m_engine.OptLayerCount(),
-               m_engine.OptDropFrames() ? 1 : 0, m_engine.OptMaxLagMs(),
+        m_compThread  = CreateThread(nullptr, 0, &CDlssNrFilter::CompleteThreadProc, this, 0, nullptr);
+        m_delivThread = CreateThread(nullptr, 0, &CDlssNrFilter::DeliverThreadProc,  this, 0, nullptr);
+        if (m_compThread)  SetThreadPriority(m_compThread,  THREAD_PRIORITY_ABOVE_NORMAL);
+        if (m_delivThread) SetThreadPriority(m_delivThread, THREAD_PRIORITY_ABOVE_NORMAL);
+        LogRaw("filter: created; enabled=%d layers=%d drop=%d procscale=%d%% (on=%d)",
+               m_cfg.enabled ? 1 : 0, m_engine.OptLayerCount(), m_engine.OptDropFrames() ? 1 : 0,
                m_engine.OptProcScale(), m_engine.OptProcEnabled() ? 1 : 0);
-        // One line per layer. The cost of a chain is the sum of its passes, so
-        // "what was the chain actually set to" is the first question a log has
-        // to be able to answer -- and it must come from the engine's live state,
-        // not from the ini, which the panel overwrites.
-        for (int i = 0; i < m_engine.OptLayerCount(); ++i) {
-            const dlssnr::LayerCfg l = m_engine.OptLayer(i);
-            LogRaw("filter:   layer %d/%d style=%d intensity=%d%% tone=%d%% "
-                   "struct=%d%% skin=%d%% automask=%d",
-                   i + 1, m_engine.OptLayerCount(), l.style, l.pctIntensity,
-                   l.pctTone, l.pctStruct, l.pctSkin, l.autoMask);
-        }
     }
     virtual ~CDlssNrFilter() {
-        // Unregister first: the panel thread walks this list, so it must not see
-        // an object that is being torn down.
         m_shutdown = true;
+        m_flushing = true;
         DlssNrRemoveRefreshSink(&CDlssNrFilter::RefreshThunk, this);
-        if (m_streamCsInit) { DeleteCriticalSection(&m_streamCs); m_streamCsInit = false; }
-        // Orphan the pins FIRST: they are refcounted and may outlive us (the
-        // graph can still call into them during teardown), so their raw
-        // back-pointer must not dangle.
+        DlssNrRemoveGraphSink(&CDlssNrFilter::GraphActionThunk, this);
+        StopPipeThreads();
+        DeleteCriticalSection(&m_streamCs);
         if (m_in)  { m_in->Orphan();  m_in->DisconnectInternal();  m_in->Release(); }
         if (m_out) { m_out->Orphan(); m_out->DisconnectInternal(); m_out->Release(); }
-        if (m_pGraph) m_pGraph->Release();
         if (m_pClock) m_pClock->Release();
         FreeMediaType(m_lastType);
-        free(m_scratchIn);
-        free(m_scratchOut);
-        // Balance the reference taken in JoinFilterGraph; the graph does not
-        // always send JoinFilterGraph(null) before dropping the filter.
+        free(m_prevWork);
         if (m_trayHooked) { m_trayHooked = false; DlssNrTray::Instance().FilterRemoved(); }
     }
-
     CInputPin*  Input()  { return m_in; }
     COutputPin* Output() { return m_out; }
-
-    // ---- live control channel -------------------------------------------
-    // Split in two so a panel change takes effect on the very frame it is
-    // picked up: ApplyRequests() runs BEFORE processing, PublishTelemetry()
-    // after. (Doing both at the end costs one frame of latency, which shows up
-    // as a stale first frame right after moving a slider.)
+    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
+        if (!ppv) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IBaseFilter) { *ppv = static_cast<IBaseFilter*>(this); AddRef(); return S_OK; }
+        if (riid == IID_IMediaFilter)          { *ppv = static_cast<IMediaFilter*>(this); AddRef(); return S_OK; }
+        if (riid == IID_IPersist)              { *ppv = static_cast<IPersist*>(this); AddRef(); return S_OK; }
+        if (riid == IID_ISpecifyPropertyPages) { *ppv = static_cast<ISpecifyPropertyPages*>(this); AddRef(); return S_OK; }
+        *ppv = nullptr; return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef()  { return InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() { LONG r = InterlockedDecrement(&m_ref); if (r == 0) delete this; return r; }
+    STDMETHODIMP GetClassID(CLSID* p) { if (!p) return E_POINTER; *p = CLSID_DlssNrFilter; return S_OK; }
+    STDMETHODIMP GetPages(CAUUID* p) {
+        if (!p) return E_POINTER;
+        p->pElems = (GUID*)CoTaskMemAlloc(sizeof(GUID));
+        if (!p->pElems) { p->cElems = 0; return E_OUTOFMEMORY; }
+        p->cElems = 1; p->pElems[0] = CLSID_DlssNrPage; return S_OK;
+    }
+    STDMETHODIMP Stop() {
+        m_state = State_Stopped; g_prevPlayerPaused = false;
+        m_flushing = true; m_needReset = true;
+        if (m_out) {
+            if (m_out->Allocator()) m_out->Allocator()->Decommit(); // unblock any GetBuffer()
+            m_out->BeginFlush();                                    // unblock DeliveryThread in pSink->Receive()
+        }
+        DrainAll(true);
+        if (m_out) m_out->EndFlush();
+        m_engine.SetFrameIntervalMs(0.0);
+        m_drop.ForgetAnchor();
+        LogRaw("filter: Stop");
+        return S_OK;
+    }
+    STDMETHODIMP Pause() {
+        // DirectShow contract: downstream renderer is paused BEFORE us and may
+        // legitimately block DeliveryThread inside pSink->Receive(). NEVER wait
+        // on DeliveryThread here (that deadlocks the player UI thread!).
+        if (m_state == State_Stopped && m_out && m_out->Allocator()) m_out->Allocator()->Commit();
+        m_state = State_Paused; g_prevPlayerPaused = true;
+        m_flushing = false;
+        m_drop.ForgetAnchor();
+        int w = 0, h = 0; if (m_in) m_in->Geometry(&w, &h);
+        const bool isP010 = m_in && IsP010Type(m_in->MediaType());
+        if (w > 0 && h > 0 && !(m_engine.Ready() && m_engine.Width() == w && m_engine.Height() == h &&
+                                m_engine.Scale() == m_engine.ProcScalePct() && m_engine.Is10Bit() == isP010)) {
+            m_engine.RequestInit(w, h, isP010 ? 1 : 0);
+        }
+        return S_OK;
+    }
+    STDMETHODIMP Run(REFERENCE_TIME) {
+        if (m_state == State_Stopped && m_out && m_out->Allocator()) m_out->Allocator()->Commit();
+        m_state = State_Running; g_prevPlayerPaused = false;
+        m_flushing = false; m_needReset = true;
+        m_pipeLastHr = S_OK;
+        m_drop.ForgetAnchor();
+        return S_OK;
+    }
+    STDMETHODIMP GetState(DWORD, FILTER_STATE* p) { if (!p) return E_POINTER; *p = m_state; return S_OK; }
+    STDMETHODIMP SetSyncSource(IReferenceClock* c) { if (m_pClock) m_pClock->Release(); m_pClock = c; if (m_pClock) m_pClock->AddRef(); return S_OK; }
+    STDMETHODIMP GetSyncSource(IReferenceClock** p) { if (!p) return E_POINTER; *p = m_pClock; if (m_pClock) m_pClock->AddRef(); return S_OK; }
+    STDMETHODIMP EnumPins(IEnumPins** ppEnum);
+    STDMETHODIMP FindPin(LPCWSTR id, IPin** pp) {
+        if (!id || !pp) return E_POINTER; *pp = nullptr;
+        if (_wcsicmp(id, L"Input") == 0)  { *pp = m_in;  m_in->AddRef();  return S_OK; }
+        if (_wcsicmp(id, L"Output") == 0) { *pp = m_out; m_out->AddRef(); return S_OK; }
+        return VFW_E_NOT_FOUND;
+    }
+    STDMETHODIMP QueryFilterInfo(FILTER_INFO* p) {
+        if (!p) return E_POINTER;
+        wcsncpy_s(p->achName, _countof(p->achName), kFilterName, _TRUNCATE);
+        p->pGraph = m_pGraph; if (m_pGraph) m_pGraph->AddRef(); return S_OK;
+    }
+    STDMETHODIMP JoinFilterGraph(IFilterGraph* pGraph, LPCWSTR) {
+        if (pGraph && !m_trayHooked)      { m_trayHooked = true;  DlssNrTray::Instance().FilterAdded(); }
+        else if (!pGraph && m_trayHooked) { m_trayHooked = false; DlssNrTray::Instance().FilterRemoved(); }
+        m_pGraph = pGraph; return S_OK;
+    }
+    STDMETHODIMP QueryVendorInfo(LPWSTR* p) {
+        if (!p) return E_POINTER;
+        const wchar_t* v = L"DLSS5Tool"; size_t n = (wcslen(v) + 1) * sizeof(wchar_t);
+        *p = (LPWSTR)CoTaskMemAlloc(n); if (!*p) return E_OUTOFMEMORY;
+        memcpy(*p, v, n); return S_OK;
+    }
+    // ---- Panel refresh & graph actions ----
+    static void RefreshThunk(void* ctx, bool) { ((CDlssNrFilter*)ctx)->RequestRefresh(); }
+    void RequestRefresh() {
+        if (m_shutdown || InterlockedCompareExchange(&m_rebuildQueued, 1, 0) != 0) return;
+        AddRef();
+        if (!TrySubmitThreadpoolCallback(&CDlssNrFilter::PoolRebuild, this, nullptr)) {
+            InterlockedExchange(&m_rebuildQueued, 0); RefreshIfNeeded(); Release();
+        }
+    }
+    static VOID CALLBACK PoolRebuild(PTP_CALLBACK_INSTANCE, PVOID ctx) {
+        auto* s = (CDlssNrFilter*)ctx; InterlockedExchange(&s->m_rebuildQueued, 0); s->RefreshIfNeeded(); s->Release();
+    }
+    struct GraphActTask { CDlssNrFilter* self; int action; };
+    static void GraphActionThunk(void* ctx, int action) {
+        auto* s = (CDlssNrFilter*)ctx;
+        if (!s || s->m_shutdown) return;
+        if (action == kGraphActReinfer) { s->RequestRefresh(); return; }
+        auto* t = new GraphActTask{ s, action }; s->AddRef();
+        if (!TrySubmitThreadpoolCallback(&CDlssNrFilter::PoolGraphAct, t, nullptr)) { s->RunGraphAction(action); s->Release(); delete t; }
+    }
+    static VOID CALLBACK PoolGraphAct(PTP_CALLBACK_INSTANCE, PVOID ctx) {
+        auto* t = (GraphActTask*)ctx; t->self->RunGraphAction(t->action); t->self->Release(); delete t;
+    }
+    void RunGraphAction(int action) {
+        if (m_shutdown || !m_pGraph) return;
+        if (action == kGraphActTogglePause) {
+            IMediaControl* mc = nullptr;
+            if (SUCCEEDED(m_pGraph->QueryInterface(IID_IMediaControl, (void**)&mc)) && mc) {
+                if (m_state == State_Running) mc->Pause(); else mc->Run();
+                mc->Release();
+            }
+        } else if (action == kGraphActStepOne) {
+            IVideoFrameStep* vfs = nullptr;
+            if (SUCCEEDED(m_pGraph->QueryInterface(IID_IVideoFrameStep, (void**)&vfs)) && vfs) {
+                if (SUCCEEDED(vfs->CanStep(0, nullptr))) vfs->Step(1, nullptr);
+                vfs->Release();
+            }
+        }
+    }
+    void RefreshIfNeeded() {
+        if (m_shutdown || !DlssNrPreviewWant() || !(m_state == State_Paused || DlssNrPreviewFrozen())) return;
+        for (int g = 0; g < 4; ++g) {
+            const LONG rev = m_engine.ParameterRevision();
+            RebuildPreview();
+            if (m_engine.ParameterRevision() == rev) break;
+        }
+    }
+    void RebuildPreview() {
+        DrainGpuOnly(); // wait for GPU completion only, NEVER wait on paused renderer!
+        EnterCriticalSection(&m_streamCs);
+        int w = 0, h = 0, slotIdx = -1, stride = 0; uint64_t fid = 0; bool isP010 = false, copied = false; size_t yuvNeed = 0;
+        EnterCriticalSection(&g_prevCs);
+        slotIdx = DlssNrPreviewSelectedSlotLocked();
+        if (slotIdx >= 0) {
+            const auto& sl = g_prevRing[slotIdx];
+            if (sl.valid && sl.hasNv12 && sl.origNv12 && sl.w > 0 && sl.h > 0) {
+                w = sl.w; h = sl.h; isP010 = sl.isP010; fid = sl.frameId;
+                stride = dlssnr::StrideOf(w, isP010 ? 2 : 1);
+                yuvNeed = dlssnr::YuvPlaneBufferBytes(w, h, isP010);
+                if (sl.nv12Cap >= yuvNeed && EnsurePrevWork(yuvNeed * 2)) { memcpy(m_prevWork, sl.origNv12, yuvNeed); copied = true; }
+            }
+        }
+        LeaveCriticalSection(&g_prevCs);
+        if (copied) {
+            BYTE* in = m_prevWork, * out = m_prevWork + yuvNeed;
+            bool ok = !m_engine.OptEnabled()
+                ? (memcpy(out, in, yuvNeed), true)
+                : m_engine.ProcessYuv(in, stride, in + (size_t)stride * h, stride,
+                                      out, stride, out + (size_t)stride * h, stride, w, h, true, isP010);
+            if (ok) {
+                const LONG rev = m_engine.ParameterRevision();
+                EnterCriticalSection(&g_prevCs);
+                if (slotIdx >= 0 && slotIdx < kPrevRingMax) {
+                    auto& sl = g_prevRing[slotIdx];
+                    if (sl.valid && sl.frameId == fid && sl.hasNv12 && sl.procNv12 && sl.nv12Cap >= yuvNeed) {
+                        memcpy(sl.procNv12, out, yuvNeed); sl.processed = m_engine.OptEnabled();
+                        sl.reInferred = true; sl.paramRev = rev; g_prevViewSeq = -1; DlssNrPreviewTouch();
+                    }
+                }
+                LeaveCriticalSection(&g_prevCs);
+            }
+        }
+        LeaveCriticalSection(&m_streamCs);
+    }
+    // ---- Streaming hot path (async double-buffered GPU pipeline) ----
+    HRESULT DoReceive(IMediaSample* pIn) {
+        if (!pIn) return E_POINTER;
+        if (m_flushing) return E_ABORT;
+        if (m_state == State_Stopped) return S_FALSE;
+        if (FAILED(m_pipeLastHr)) return m_pipeLastHr;
+        AM_MEDIA_TYPE* pSampleMt = nullptr;
+        if (pIn->GetMediaType(&pSampleMt) == S_OK && pSampleMt) {
+            if (IsSupportedType(pSampleMt) && m_in->UpdateMediaType(pSampleMt)) {
+                DrainGpuOnly();
+                if (m_out) m_out->SetOutStridePx(0);
+                FreeMediaType(m_lastType); CopyMediaType(m_lastType, pSampleMt);
+                m_hasLastType = m_pendingOutMt = true;
+                int nw = 0, nh = 0; m_in->Geometry(&nw, &nh);
+                int cMat = 0, cTf = 0; bool cFull = false, cExpl = false;
+                ExtractColorInfo(pSampleMt, nw, nh, &cMat, &cFull, &cTf, &cExpl);
+                m_engine.SetColorSpace(cMat, cFull, cTf, m_engine.HdrPeakNits(), cExpl);
+            }
+            FreeMediaType(*pSampleMt); CoTaskMemFree(pSampleMt);
+        }
+        const AM_MEDIA_TYPE* mt = m_in->MediaType();
+        if (!mt) return VFW_E_NOT_CONNECTED;
+        int w = 0, h = 0; m_in->Geometry(&w, &h);
+        if (!dlssnr::IsValidVideoGeometry(w, h)) return E_UNEXPECTED;
+        const bool isYuv = IsYuvType(mt), isNv12 = IsNv12Type(mt), isP010 = IsP010Type(mt);
+        const int bpp = BytesPerPixel(mt);
+        const int stride = dlssnr::StrideOf(w, isP010 ? 2 : (isYuv ? 1 : bpp));
+        const size_t need = (size_t)SampleSizeOf(mt, w, h);
+        ApplyRequests();
+        IMediaSideDataLocal* inSide = nullptr;
+        if (SUCCEEDED(pIn->QueryInterface(IID_IMediaSideData_G, (void**)&inSide)) && inSide) {
+            const BYTE* sd = nullptr; size_t sz = 0; float peak = 0.0f; bool hasHdr = false;
+            if (SUCCEEDED(inSide->GetSideData(IID_MediaSideDataHDRContentLightLevel_G, &sd, &sz)) && sd && sz >= sizeof(MediaSideDataHDRCLLLocal)) {
+                auto* cll = (const MediaSideDataHDRCLLLocal*)sd;
+                if (cll->MaxCLL >= 200u && cll->MaxCLL <= 10000u) peak = (float)cll->MaxCLL;
+                hasHdr = true;
+            }
+            if (SUCCEEDED(inSide->GetSideData(IID_MediaSideDataHDR_G, &sd, &sz)) && sd && sz >= sizeof(MediaSideDataHDRLocal)) {
+                auto* hdr = (const MediaSideDataHDRLocal*)sd;
+                if (peak <= 0.0f && hdr->max_display_mastering_luminance >= 200.0 && hdr->max_display_mastering_luminance <= 10000.0)
+                    peak = (float)hdr->max_display_mastering_luminance;
+                hasHdr = true;
+            }
+            if (hasHdr) m_engine.UpdateHdrFromSideData(peak > 0.0f ? peak : 1000.0f);
+        }
+        const double tEnter = NowMsLocal();
+        if (ShouldDropLateFrame(pIn, w, h, isNv12 || isP010, isP010)) {
+            if (inSide) inSide->Release();
+            InterlockedIncrement(&m_droppedLate);
+            ++m_profDrops;
+            PublishTelemetry(w, h, bpp, false, kReasonNone, true);
+            return S_OK;
+        }
+        BYTE* pSrc = nullptr;
+        if (FAILED(pIn->GetPointer(&pSrc)) || !pSrc || pIn->GetSize() < (long)need) {
+            if (inSide) inSide->Release();
+            return E_UNEXPECTED;
+        }
+        if (!m_out->Allocator()) { if (inSide) inSide->Release(); return VFW_E_NOT_CONNECTED; }
+        IMediaSample* pOut = nullptr;
+        HRESULT hr = m_out->Allocator()->GetBuffer(&pOut, nullptr, nullptr, 0);
+        if (FAILED(hr) || !pOut) { if (inSide) inSide->Release(); return hr; }
+        // Honor downstream renderer dynamic padded-stride media types (EVR / VMR9 / VMR7 / D3D11).
+        AM_MEDIA_TYPE* pOutMt = nullptr;
+        if (pOut->GetMediaType(&pOutMt) == S_OK && pOutMt) {
+            if (const auto* ob = BitmapHeaderOf(pOutMt)) {
+                const int ow = abs(ob->biWidth);
+                if (ow >= w && ow <= dlssnr::kMaxVideoDim) m_out->SetOutStridePx(ow);
+            }
+            FreeMediaType(*pOutMt); CoTaskMemFree(pOutMt);
+        }
+        const int outW = (m_out->OutStridePx() >= w) ? m_out->OutStridePx() : w;
+        const int outStride = dlssnr::StrideOf(outW, isP010 ? 2 : (isYuv ? 1 : bpp));
+        const size_t outNeed = isYuv ? ((size_t)outStride * (size_t)(h + (h + 1) / 2)) : ((size_t)outStride * (size_t)h);
+        BYTE* pDst = nullptr;
+        hr = pOut->GetPointer(&pDst);
+        if (FAILED(hr) || !pDst || pOut->GetSize() < (long)outNeed) { pOut->Release(); if (inSide) inSide->Release(); return FAILED(hr) ? hr : E_UNEXPECTED; }
+        // Prepare sample metadata + inline HDR side-data wrapper.
+        REFERENCE_TIME ptsS = 0, ptsE = 0, mS = 0, mE = 0;
+        const bool hasPts = SUCCEEDED(pIn->GetTime(&ptsS, &ptsE));
+        if (hasPts) pOut->SetTime(&ptsS, &ptsE);
+        if (SUCCEEDED(pIn->GetMediaTime(&mS, &mE))) pOut->SetMediaTime(&mS, &mE);
+        pOut->SetSyncPoint(pIn->IsSyncPoint() == S_OK);
+        pOut->SetPreroll(pIn->IsPreroll() == S_OK);
+        pOut->SetDiscontinuity(pIn->IsDiscontinuity() == S_OK);
+        pOut->SetActualDataLength((long)outNeed);
+        if (m_pendingOutMt && m_hasLastType && outW == w) { pOut->SetMediaType(&m_lastType); m_pendingOutMt = false; }
+        IMediaSample* pDeliver = pOut;
+        if (inSide) {
+            static const GUID kSideGuids[] = {
+                IID_MediaSideDataHDR_G, IID_MediaSideDataHDRContentLightLevel_G,
+                IID_MediaSideDataHDR10Plus_G, IID_MediaSideDataDOVIRPU_G, IID_MediaSideDataDOVIMetadata_G,
+            };
+            IMediaSideDataLocal* outSide = nullptr;
+            pOut->QueryInterface(IID_IMediaSideData_G, (void**)&outSide);
+            for (const GUID& gid : kSideGuids) {
+                const BYTE* sd = nullptr; size_t sz = 0;
+                if (SUCCEEDED(inSide->GetSideData(gid, &sd, &sz)) && sd && sz > 0) {
+                    if (!outSide) {
+                        auto* w2 = new CSideDataSample(pOut);
+                        outSide = static_cast<IMediaSideDataLocal*>(w2); outSide->AddRef();
+                        pDeliver = static_cast<IMediaSample*>(w2);
+                    }
+                    outSide->SetSideData(gid, sd, sz);
+                }
+            }
+            if (outSide) outSide->Release();
+            inSide->Release(); inSide = nullptr;
+        }
+        IPin* pDown = m_out->Connected();
+        if (!pDown || m_flushing) {
+            if (pDeliver != pOut) pDeliver->Release();
+            pOut->Release();
+            return m_flushing ? E_ABORT : VFW_E_NOT_CONNECTED;
+        }
+        IMemInputPin* pSink = m_out->Sink();
+        bool ownedSink = false;
+        if (!pSink) { hr = pDown->QueryInterface(IID_IMemInputPin, (void**)&pSink); ownedSink = SUCCEEDED(hr) && pSink; }
+        const int safeDeliv = dlssnr::SafeDelivCap(m_out->AllocBuffers(), dlssnr::kPipeSlots, kDelivCap);
+        const bool canGpu = m_engine.OptEnabled() && m_engine.Ready() && (isNv12 || isP010) &&
+                            m_engine.Width() == w && m_engine.Height() == h && m_engine.Is10Bit() == isP010;
+        if (canGpu && safeDeliv > 0 && m_state == State_Running && m_compThread && m_delivThread && pSink) {
+            const int slot = m_engine.SubmitYuv(pSrc, stride, pSrc + (size_t)stride * h, stride,
+                                                w, h, m_needReset != 0, isP010);
+            if (slot >= 0) {
+                m_needReset = false;
+                if (!ownedSink) pSink->AddRef();
+                PipeJob job{};
+                job.slot = slot; job.pOut = pOut; job.pDeliver = pDeliver; job.pSink = pSink;
+                job.pDst = pDst; job.w = w; job.h = h; job.inStride = stride; job.outStride = outStride; job.bpp = bpp;
+                job.isNv12 = isNv12; job.isP010 = isP010; job.isYuv = isYuv;
+                job.hasPts = hasPts; job.ptsStart = ptsS;
+                job.paramRev = m_engine.ParameterRevision();
+                job.colorMatrix = m_engine.ColorMatrix(); job.fullRange = m_engine.ColorFullRange();
+                job.transferFunc = m_engine.TransferFunc();
+                job.tEnter = tEnter; job.tSubmit = NowMsLocal();
+                if (DlssNrPreviewWant()) {
+                    job.origCopy = (BYTE*)malloc(need);
+                    if (job.origCopy) memcpy(job.origCopy, pSrc, need);
+                }
+                EnqueueGpuJob(job);
+                return S_OK;
+            }
+        }
+        // ---- Synchronous GPU / passthrough path (keeps strict FIFO via DeliveryThread) ----
+        DrainGpuOnly();
+        int reason = kReasonNone;
+        bool done = false;
+        EnterCriticalSection(&m_streamCs);
+        if (!m_engine.OptEnabled())        { reason = kReasonDisabled; m_needReset = true; SetStatusLocal("disabled"); }
+        else if (!m_engine.Ready())        { reason = m_engine.GaveUp() ? kReasonGiveUp : kReasonNotReady; SetStatusLocal(m_engine.GaveUp() ? "engine init FAILED" : "loading model..."); }
+        else if (m_engine.Width() != w || m_engine.Height() != h || m_engine.Is10Bit() != isP010) {
+            reason = kReasonSizeMismatch; m_engine.RequestInit(w, h, isP010 ? 1 : 0); SetStatusLocal("re-initializing engine...");
+        } else if (!isNv12 && !isP010)     { reason = kReasonBpp; SetStatusLocal("input not NV12/P010 - passthrough"); }
+        else {
+            done = m_engine.ProcessYuv(pSrc, stride, pSrc + (size_t)stride * h, stride,
+                                       pDst, outStride, pDst + (size_t)outStride * h, outStride, w, h, m_needReset != 0, isP010);
+            if (done) {
+                m_needReset = false;
+                const double hw = dlssnr::LastGpuMs();
+                if (hw > 0.0) m_engine.RecordProcessMs(hw);
+            } else { reason = kReasonProcessFail; SetStatusLocal("engine error - passthrough"); }
+        }
+        if (!done) {
+            if (outStride == stride) memcpy(pDst, pSrc, need);
+            else {
+                const int rows = isYuv ? (h + (h + 1) / 2) : h;
+                const size_t rowB = (size_t)(stride < outStride ? stride : outStride);
+                for (int y = 0; y < rows; ++y) memcpy(pDst + (size_t)y * outStride, pSrc + (size_t)y * stride, rowB);
+            }
+        }
+        LeaveCriticalSection(&m_streamCs);
+        if (m_pClock) { REFERENCE_TIME clk = 0; if (SUCCEEDED(m_pClock->GetTime(&clk))) m_drop.MarkDone(clk); }
+        DlssNrPreviewFrame(pSrc, pDst, w, h, bpp, isNv12, isP010, isYuv, stride, outStride, (int64_t)ptsS, hasPts, done,
+                           m_engine.ParameterRevision(), m_engine.ColorMatrix(), m_engine.ColorFullRange(), m_engine.TransferFunc());
+        PublishTelemetry(w, h, bpp, done, reason);
+        if (pSink && !m_flushing && m_delivThread && safeDeliv > 0) {
+            if (!ownedSink) pSink->AddRef();
+            PipeJob job{};
+            job.slot = -1; job.pOut = pOut; job.pDeliver = pDeliver; job.pSink = pSink;
+            job.w = w; job.h = h; job.bpp = bpp; job.processed = done; job.reason = reason;
+            EnqueueDelivJob(job);
+            return S_OK;
+        }
+        if (pSink && !m_flushing) hr = pSink->Receive(pDeliver);
+        if (ownedSink) pSink->Release();
+        if (pDeliver != pOut) pDeliver->Release();
+        pOut->Release();
+        return hr;
+    }
+    void OnInputConnected() {
+        if (m_out) m_out->SetOutStridePx(0);
+        if (m_in && m_in->MediaType()) {
+            FreeMediaType(m_lastType); CopyMediaType(m_lastType, m_in->MediaType()); m_hasLastType = true;
+            int w = 0, h = 0; m_in->Geometry(&w, &h);
+            int cMat = 0, cTf = 0; bool cFull = false, cExpl = false;
+            ExtractColorInfo(m_in->MediaType(), w, h, &cMat, &cFull, &cTf, &cExpl);
+            m_engine.SetColorSpace(cMat, cFull, cTf, 1000.0f, cExpl);
+            if (m_out && m_out->Connected()) m_pendingOutMt = true;
+        }
+    }
+    void OnInputDisconnected() { DrainAll(true); m_needReset = true; }
+    HRESULT OnInputEndOfStream() { DrainAll(false); return m_out ? m_out->EndOfStream() : S_OK; }
+    void OnInputFlush() {
+        m_flushing = true; m_needReset = true;
+        if (m_out) {
+            if (m_out->Allocator()) m_out->Allocator()->Decommit();
+            m_out->BeginFlush(); // unblock DeliveryThread in pSink->Receive() first!
+        }
+        DrainAll(true);
+    }
+    void OnInputEndFlush() {
+        if (m_out && m_out->Allocator() && m_state != State_Stopped) m_out->Allocator()->Commit();
+        m_flushing = false; m_needReset = true; m_pipeLastHr = S_OK;
+        if (m_out) m_out->EndFlush();
+    }
+    void OnInputNewSegment(REFERENCE_TIME s, REFERENCE_TIME e, double r) {
+        DrainGpuOnly(); m_drop.ForgetAnchor(); if (m_out) m_out->NewSegment(s, e, r);
+    }
+    const AM_MEDIA_TYPE* LastType() const { return m_hasLastType ? &m_lastType : nullptr; }
+private:
+    static constexpr int kDelivCap = 4;
+    struct PipeJob {
+        int slot = -1, reason = 0;
+        IMediaSample* pOut = nullptr, * pDeliver = nullptr;
+        IMemInputPin* pSink = nullptr;
+        BYTE* pDst = nullptr, * origCopy = nullptr;
+        int w = 0, h = 0, inStride = 0, outStride = 0, bpp = 0, colorMatrix = 0, transferFunc = 0;
+        bool isNv12 = false, isP010 = false, isYuv = false, hasPts = false, fullRange = false, processed = false;
+        REFERENCE_TIME ptsStart = 0; LONG paramRev = 0;
+        double tEnter = 0.0, tSubmit = 0.0, tCompDone = 0.0, compMs = 0.0, gpuHwMs = 0.0;
+    };
+    static void ReleaseJob(PipeJob& j) {
+        if (j.origCopy) { free(j.origCopy); j.origCopy = nullptr; }
+        if (j.pDeliver && j.pDeliver != j.pOut) j.pDeliver->Release();
+        if (j.pOut)  j.pOut->Release();
+        if (j.pSink) j.pSink->Release();
+        j.pDeliver = j.pOut = nullptr; j.pSink = nullptr;
+    }
+    void EnqueueGpuJob(const PipeJob& j) {
+        AcquireSRWLockExclusive(&m_gpuLock);
+        while (m_gpuCount >= dlssnr::kPipeSlots && !m_pipeDiscard && !m_pipeQuit)
+            SleepConditionVariableSRW(&m_gpuCvSpace, &m_gpuLock, INFINITE, 0);
+        if (m_pipeDiscard || m_pipeQuit) {
+            ReleaseSRWLockExclusive(&m_gpuLock);
+            dlssnr::CompleteFrame(j.slot, nullptr, 0, nullptr, 0);
+            PipeJob tmp = j; ReleaseJob(tmp);
+            return;
+        }
+        m_gpuQ[m_gpuTail] = j;
+        m_gpuTail = (m_gpuTail + 1) % dlssnr::kPipeSlots;
+        ++m_gpuCount;
+        ReleaseSRWLockExclusive(&m_gpuLock);
+        WakeConditionVariable(&m_gpuCvReady);
+    }
+    void EnqueueDelivJob(const PipeJob& j) {
+        const int cap = dlssnr::SafeDelivCap(m_out ? m_out->AllocBuffers() : kDelivCap + 2, dlssnr::kPipeSlots, kDelivCap);
+        const int lim = cap > 0 ? cap : 1;
+        AcquireSRWLockExclusive(&m_delivLock);
+        while (m_delivCount >= lim && !m_pipeDiscard && !m_pipeQuit)
+            SleepConditionVariableSRW(&m_delivCvSpace, &m_delivLock, INFINITE, 0);
+        if (m_pipeDiscard || m_pipeQuit) {
+            ReleaseSRWLockExclusive(&m_delivLock);
+            PipeJob tmp = j; ReleaseJob(tmp);
+            return;
+        }
+        m_delivQ[m_delivTail] = j;
+        m_delivTail = (m_delivTail + 1) % kDelivCap;
+        ++m_delivCount;
+        ReleaseSRWLockExclusive(&m_delivLock);
+        WakeConditionVariable(&m_delivCvReady);
+    }
+    // Wait ONLY for in-flight GPU work to finish (NEVER blocks on paused renderer!).
+    void DrainGpuOnly() {
+        if (!m_compThread) return;
+        AcquireSRWLockExclusive(&m_gpuLock);
+        while (m_gpuCount > 0 || m_compBusy) SleepConditionVariableSRW(&m_gpuCvEmpty, &m_gpuLock, INFINITE, 0);
+        ReleaseSRWLockExclusive(&m_gpuLock);
+    }
+    // Drain both GPU completion and downstream delivery (only call on Flush/Stop/EOS/Destroy).
+    void DrainAll(bool discard) {
+        if (discard) {
+            AcquireSRWLockExclusive(&m_gpuLock);   m_pipeDiscard = true; ReleaseSRWLockExclusive(&m_gpuLock);
+            AcquireSRWLockExclusive(&m_delivLock); m_pipeDiscard = true; ReleaseSRWLockExclusive(&m_delivLock);
+            WakeAllConditionVariable(&m_gpuCvSpace);
+            WakeAllConditionVariable(&m_delivCvSpace);
+        }
+        DrainGpuOnly();
+        if (m_delivThread) {
+            AcquireSRWLockExclusive(&m_delivLock);
+            while (m_delivCount > 0 || m_delivBusy) SleepConditionVariableSRW(&m_delivCvEmpty, &m_delivLock, INFINITE, 0);
+            ReleaseSRWLockExclusive(&m_delivLock);
+        }
+        if (discard) {
+            AcquireSRWLockExclusive(&m_gpuLock);   m_pipeDiscard = false; ReleaseSRWLockExclusive(&m_gpuLock);
+            AcquireSRWLockExclusive(&m_delivLock); m_pipeDiscard = false; ReleaseSRWLockExclusive(&m_delivLock);
+        }
+    }
+    void StopPipeThreads() {
+        DrainAll(true);
+        AcquireSRWLockExclusive(&m_gpuLock);   m_pipeQuit = true; ReleaseSRWLockExclusive(&m_gpuLock);
+        AcquireSRWLockExclusive(&m_delivLock); m_pipeQuit = true; ReleaseSRWLockExclusive(&m_delivLock);
+        WakeAllConditionVariable(&m_gpuCvReady);
+        WakeAllConditionVariable(&m_delivCvReady);
+        if (m_compThread)  { WaitForSingleObject(m_compThread,  10000); CloseHandle(m_compThread);  m_compThread  = nullptr; }
+        if (m_delivThread) { WaitForSingleObject(m_delivThread, 10000); CloseHandle(m_delivThread); m_delivThread = nullptr; }
+    }
+    static DWORD WINAPI CompleteThreadProc(LPVOID ctx) { ((CDlssNrFilter*)ctx)->CompleteWorkerLoop(); return 0; }
+    static DWORD WINAPI DeliverThreadProc (LPVOID ctx) { ((CDlssNrFilter*)ctx)->DeliverWorkerLoop();  return 0; }
+    // Stage 2: waits GPU fence + copies readback -> pOut, frees GPU slot IMMEDIATELY,
+    // then hands pOut to DeliveryThread without ever touching pSink->Receive().
+    void CompleteWorkerLoop() {
+        for (;;) {
+            PipeJob j{};
+            AcquireSRWLockExclusive(&m_gpuLock);
+            while (m_gpuCount == 0 && !m_pipeQuit) SleepConditionVariableSRW(&m_gpuCvReady, &m_gpuLock, INFINITE, 0);
+            if (m_gpuCount == 0 && m_pipeQuit) { ReleaseSRWLockExclusive(&m_gpuLock); return; }
+            j = m_gpuQ[m_gpuHead];
+            m_gpuHead = (m_gpuHead + 1) % dlssnr::kPipeSlots;
+            --m_gpuCount;
+            m_compBusy = true;
+            const bool discard = m_pipeDiscard || m_flushing;
+            ReleaseSRWLockExclusive(&m_gpuLock);
+            WakeConditionVariable(&m_gpuCvSpace);
+            const double tC0 = NowMsLocal();
+            const bool ok = discard
+                ? dlssnr::CompleteFrame(j.slot, nullptr, 0, nullptr, 0)
+                : dlssnr::CompleteFrame(j.slot, j.pDst, j.outStride, j.pDst + (size_t)j.outStride * j.h, j.outStride);
+            const double tC1 = NowMsLocal();
+            if (ok && !discard && !m_flushing) {
+                if (m_pClock) { REFERENCE_TIME clk = 0; if (SUCCEEDED(m_pClock->GetTime(&clk))) m_drop.MarkDone(clk); }
+                if (j.origCopy) {
+                    DlssNrPreviewFrame(j.origCopy, j.pDst, j.w, j.h, j.bpp, j.isNv12, j.isP010, j.isYuv, j.inStride, j.outStride,
+                                       (int64_t)j.ptsStart, j.hasPts, true, j.paramRev, j.colorMatrix, j.fullRange, j.transferFunc);
+                    free(j.origCopy); j.origCopy = nullptr;
+                }
+                const double hw = dlssnr::LastGpuMs();
+                j.processed = true; j.reason = kReasonNone;
+                j.tCompDone = tC1;  j.compMs = tC1 - tC0;
+                j.gpuHwMs   = (hw > 0.0) ? hw : j.compMs;
+                EnqueueDelivJob(j);
+            } else {
+                ReleaseJob(j);
+            }
+            AcquireSRWLockExclusive(&m_gpuLock);
+            m_compBusy = false;
+            const bool empty = (m_gpuCount == 0);
+            ReleaseSRWLockExclusive(&m_gpuLock);
+            if (empty) WakeAllConditionVariable(&m_gpuCvEmpty);
+        }
+    }
+    // Stage 3: sole caller of downstream pSink->Receive() (strict FIFO, may block when paused).
+    void DeliverWorkerLoop() {
+        for (;;) {
+            PipeJob j{};
+            AcquireSRWLockExclusive(&m_delivLock);
+            while (m_delivCount == 0 && !m_pipeQuit) SleepConditionVariableSRW(&m_delivCvReady, &m_delivLock, INFINITE, 0);
+            if (m_delivCount == 0 && m_pipeQuit) { ReleaseSRWLockExclusive(&m_delivLock); return; }
+            j = m_delivQ[m_delivHead];
+            m_delivHead = (m_delivHead + 1) % kDelivCap;
+            --m_delivCount;
+            m_delivBusy = true;
+            const bool discard = m_pipeDiscard || m_flushing;
+            ReleaseSRWLockExclusive(&m_delivLock);
+            WakeConditionVariable(&m_delivCvSpace);
+            if (!discard && !m_flushing && j.pSink && j.pDeliver) {
+                const double tD0 = NowMsLocal();
+                HRESULT hr = j.pSink->Receive(j.pDeliver);
+                const double tD1 = NowMsLocal();
+                if (!m_flushing && FAILED(hr)) m_pipeLastHr = hr;
+                if (j.slot >= 0 && j.processed) {
+                    if (j.gpuHwMs > 0.0) m_engine.RecordProcessMs(j.gpuHwMs);
+                    const double period = m_profPrevValid ? (j.tCompDone - m_profPrevDone) : 0.0;
+                    if (!m_profPrevValid || period <= 0.0 || period > 500.0) {
+                        m_profCount = m_profDrops = 0; m_profPeriod = m_profSub = m_profComp = m_profDeliv = m_profHw = 0.0;
+                        m_profPrevValid = true;
+                    } else {
+                        m_profPeriod += period; m_profSub += (j.tSubmit - j.tEnter);
+                        m_profComp += j.compMs; m_profDeliv += (tD1 - tD0); m_profHw += j.gpuHwMs;
+                        if (++m_profCount >= 60) {
+                            const double inv = 1.0 / m_profCount, avgP = m_profPeriod * inv;
+                            LogRaw("filter: async timing (%df avg, %d drops): period=%.2f ms (%.1f fps) | gpu_hw=%.2f submit=%.2f comp=%.2f deliver=%.2f ms",
+                                   m_profCount, m_profDrops, avgP, avgP > 0.0 ? 1000.0 / avgP : 0.0,
+                                   m_profHw * inv, m_profSub * inv, m_profComp * inv, m_profDeliv * inv);
+                            m_profCount = m_profDrops = 0; m_profPeriod = m_profSub = m_profComp = m_profDeliv = m_profHw = 0.0;
+                        }
+                    }
+                    m_profPrevDone = j.tCompDone;
+                    if (((++m_statusTick & 7) == 1) || m_lastPubReason != kReasonNone) {
+                        char buf[128]; _snprintf_s(buf, sizeof(buf), _TRUNCATE, "ACTIVE %dx%d  %.1f ms/frame", j.w, j.h, m_engine.LastProcessMs());
+                        SetStatusLocal(buf);
+                    }
+                    m_lastPubReason = kReasonNone;
+                    PublishTelemetry(j.w, j.h, j.bpp, true, kReasonNone);
+                }
+            }
+            ReleaseJob(j);
+            AcquireSRWLockExclusive(&m_delivLock);
+            m_delivBusy = false;
+            const bool empty = (m_delivCount == 0);
+            ReleaseSRWLockExclusive(&m_delivLock);
+            if (empty) WakeAllConditionVariable(&m_delivCvEmpty);
+        }
+    }
     void ApplyRequests() {
         if (!g_shared) return;
-        SharedState* s = g_shared;
-        long seq = s->reqSeq;
+        const long seq = g_shared->reqSeq;
         if (seq == m_lastSeq) return;
         m_lastSeq = seq;
-        m_cfg.enabled = s->reqEnabled != 0;
-        // The request block predates layers: it can describe exactly ONE set of
-        // parameters, so it edits the layer the panel is looking at (layer 1
-        // until someone selects another one). The in-process panel does not come
-        // through here at all -- it calls Engine::SetOptions() directly, which is
-        // also why skinStruct / autoMask were never mirrored into this struct.
-        // This path exists for an external writer, and "the current layer" is the
-        // only honest answer it can give; the chain's LENGTH is not something it
-        // can set either, and it is not something it can break.
-        m_engine.SetOptions(m_cfg.enabled, s->reqStyle, Clamp01(s->reqIntensity),
-                            Clamp01(s->reqLocalTone), Clamp01(s->reqLocalStruct),
+        m_cfg.enabled = g_shared->reqEnabled != 0;
+        m_engine.SetOptions(m_cfg.enabled, g_shared->reqStyle, Clamp01(g_shared->reqIntensity),
+                            Clamp01(g_shared->reqLocalTone), Clamp01(g_shared->reqLocalStruct),
                             m_engine.OptSkin(), m_engine.OptAutoMask());
-        LogRaw("panel: enabled=%d layer=%d/%d style=%d intensity=%d%% tone=%d%% "
-               "struct=%d%% skin=%d%% automask=%d",
-               m_engine.OptEnabled() ? 1 : 0,
-               m_engine.OptSelLayer() + 1, m_engine.OptLayerCount(),
-               m_engine.OptStyle(), (int)(m_engine.OptIntensity() * 100),
-               (int)(m_engine.OptTone() * 100), (int)(m_engine.OptStruct() * 100),
-               (int)(m_engine.OptSkin() * 100), m_engine.OptAutoMask() ? 1 : 0);
-        s->reqApplied = seq;
+        g_shared->reqApplied = seq;
     }
-
-    void PublishTelemetry(int w, int h, int bpp, bool processed, int reasonOverride,
-                          bool dropped = false) {
+    bool ShouldDropLateFrame(IMediaSample* pIn, int w, int h, bool isSupportedYuv, bool isP010) {
+        const bool on = m_engine.OptDropFrames();
+        if (on != m_dropWasOn) { m_dropWasOn = on; m_drop.ForgetAnchor(); }
+        if (!on) return false;
+        if (!m_engine.OptEnabled() || !m_engine.Ready() || !isSupportedYuv ||
+            m_engine.Width() != w || m_engine.Height() != h || m_engine.Is10Bit() != isP010 ||
+            m_state != State_Running || !m_pClock || pIn->IsPreroll() == S_OK) {
+            m_drop.ForgetAnchor(); return false;
+        }
+        REFERENCE_TIME ts = 0, te = 0, now = 0;
+        if (pIn->GetTime(&ts, &te) != S_OK || FAILED(m_pClock->GetTime(&now))) return false;
+        bool reanchored = false;
+        const bool drop = m_drop.Decide(now, ts, pIn->IsDiscontinuity() == S_OK, m_engine.LastProcessMs(),
+                                        FrameIntervalOf(m_in ? m_in->MediaType() : nullptr),
+                                        m_engine.OptMaxLagMs(), &reanchored);
+        if (reanchored) LogRaw("filter: drop policy re-anchored (lag %.1f ms)", m_drop.lastLagMs);
+        return drop;
+    }
+    void PublishTelemetry(int w, int h, int bpp, bool processed, int reason, bool dropped = false) {
         if (!g_shared) return;
         SharedState* s = g_shared;
         InterlockedIncrement(&s->heartbeat);
@@ -2322,1080 +1960,281 @@ public:
         if (dropped)        InterlockedIncrement(&s->framesDropped);
         else if (processed) InterlockedIncrement(&s->framesProcessed);
         else                InterlockedIncrement(&s->framesPassthrough);
-        s->engineReady   = m_engine.Ready() ? 1 : 0;
-        s->engineGaveUp  = m_engine.GaveUp() ? 1 : 0;
-        s->engineW       = m_engine.Width();
-        s->engineH       = m_engine.Height();
-        s->videoW        = w;
-        s->videoH        = h;
-        s->inputBpp      = bpp;
-        s->enabled       = m_engine.OptEnabled() ? 1 : 0;
+        s->engineReady = m_engine.Ready() ? 1 : 0; s->engineGaveUp = m_engine.GaveUp() ? 1 : 0;
+        s->engineW = m_engine.Width(); s->engineH = m_engine.Height();
+        s->videoW = w; s->videoH = h; s->inputBpp = bpp;
+        s->enabled = m_engine.OptEnabled() ? 1 : 0;
         s->lastProcessMs = m_engine.LastProcessMs();
-        // ---- late-frame policy ----
-        // Cumulative for the life of this shared block, i.e. it spans every file
-        // this process has played, exactly like framesSeen/Processed above.
+        const REFERENCE_TIME iv = m_drop.EffectiveInterval(FrameIntervalOf(m_in ? m_in->MediaType() : nullptr));
+        m_engine.SetFrameIntervalMs(iv > 0 ? ((double)iv / 10000.0) : 0.0);
         const long seen = s->framesSeen, drp = s->framesDropped;
-        s->dropEnabled   = m_engine.OptDropFrames() ? 1 : 0;
-        s->dropPct       = (seen > 0) ? (float)(100.0 * (double)drp / (double)seen) : 0.0f;
-        s->dropLagMs     = m_dropLagMs;
-        // How many passes this frame actually cost. `requested` is the chain the
-        // panel is set to, `active` is what the engine has built so far -- the
-        // two differ for the frame or two between "the user raised the count"
-        // and "the next frame created the missing features".
-        s->layersRequested = m_engine.OptLayerCount();
-        s->layersActive    = dlssnr::ActiveLayers();
-        // Which network this frame went through. `requested` is the panel/ini
-        // value, `applied` is what the live features were created with; they
-        // differ when the DLL refused the preset and the engine fell back.
-        s->modelRequested  = m_engine.OptModel();
-        s->modelApplied    = m_engine.AppliedModel();
-        s->pid           = (long)GetCurrentProcessId();
-        SetStatus(reasonOverride, "%s", m_statusText);
-    }
-
-    // ---- IUnknown / IPersist / IMediaFilter / IBaseFilter ----
-    STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
-        if (!ppv) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_IBaseFilter) {
-            LogProbeOnce("Filter", riid, true);
-            *ppv = static_cast<IBaseFilter*>(this); AddRef(); return S_OK;
-        }
-        if (riid == IID_IMediaFilter) { LogProbeOnce("Filter", riid, true); *ppv = static_cast<IMediaFilter*>(this); AddRef(); return S_OK; }
-        if (riid == IID_IPersist)     { LogProbeOnce("Filter", riid, true); *ppv = static_cast<IPersist*>(this);    AddRef(); return S_OK; }
-        if (riid == IID_ISpecifyPropertyPages) {
-            LogProbeOnce("Filter", riid, true);
-            *ppv = static_cast<ISpecifyPropertyPages*>(this); AddRef(); return S_OK;
-        }
-        LogProbeOnce("Filter", riid, false);
-        *ppv = nullptr; return E_NOINTERFACE;
-    }
-    STDMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_ref); }
-    STDMETHODIMP_(ULONG) Release() {
-        LONG r = InterlockedDecrement(&m_ref);
-        if (r == 0) delete this;
-        return r;
-    }
-
-    STDMETHODIMP GetClassID(CLSID* pCls) {
-        if (!pCls) return E_POINTER;
-        *pCls = CLSID_DlssNrFilter;
-        return S_OK;
-    }
-
-    // ---- ISpecifyPropertyPages ----
-    // Hands the player's property frame the CLSID of our settings page, which
-    // is what puts "DLSSNR" into Filters -> Properties (same mechanism LAV uses).
-    STDMETHODIMP GetPages(CAUUID* pPages) {
-        if (!pPages) return E_POINTER;
-        pPages->pElems = (GUID*)CoTaskMemAlloc(sizeof(GUID));
-        if (!pPages->pElems) { pPages->cElems = 0; return E_OUTOFMEMORY; }
-        pPages->cElems = 1;
-        pPages->pElems[0] = CLSID_DlssNrPage;
-        return S_OK;
-    }
-
-    STDMETHODIMP Stop() {
-        m_state = State_Stopped;
-        // A seek/stop makes every queued sample worthless, and the renderer must
-        // stop expecting one. Without the flush markers the graph could wait for
-        // a delivery that will never be useful -- the seek hang.
-        m_flushing = true;
-        m_needReset = true;
-        ForgetDropAnchor();       // the next frame starts a new timeline
-        LogRaw("filter: Stop -> stopped (frames while paused: %d)", m_framesWhilePaused);
-        return S_OK;
-    }
-    STDMETHODIMP Pause() {
-        m_state = State_Paused;
-        m_flushing = false;                 // EndFlush may never arrive
-        ForgetDropAnchor();                 // pausing ends the current timeline
-        // Now that a format is locked in, warm the engine up. Async: the graph
-        // keeps running and frames pass through until the model is loaded.
-        int w = 0, h = 0;
-        if (m_in) m_in->Geometry(&w, &h);
-        LogRaw("filter: Pause (input %dx%d, in-conn=%d out-conn=%d)",
-               w, h, m_in && m_in->Connected() ? 1 : 0, m_out && m_out->Connected() ? 1 : 0);
-        // Warm the engine up even when disabled: the master switch is live now,
-        // and it can only be instant if the model is already loaded. Skip the
-        // request when the session already matches -- a seek pings Pause a lot
-        // and there is no reason to touch the engine on each one.
-        if (w > 0 && h > 0 && !(m_engine.Ready() &&
-                                m_engine.Width() == w && m_engine.Height() == h &&
-                                m_engine.Scale() == m_engine.ProcScalePct())) {
-            LogRaw("filter: Pause -> requesting engine init %dx%d at %d%%",
-                   w, h, m_engine.ProcScalePct());
-            m_engine.RequestInit(w, h);
-        }
-        return S_OK;
-    }
-    STDMETHODIMP Run(REFERENCE_TIME) {
-        m_state = State_Running;
-        m_flushing = false;
-        m_needReset = true;
-        ForgetDropAnchor();       // re-anchor on the first frame of this run
-        LogRaw("filter: Run -> running (paused-time frames seen: %d)", m_framesWhilePaused);
-        m_framesWhilePaused = 0;
-        m_droppedFlush = m_droppedStopped = 0;
-        return S_OK;
-    }
-    STDMETHODIMP GetState(DWORD, FILTER_STATE* pState) {
-        if (!pState) return E_POINTER;
-        *pState = m_state;
-        return S_OK;
-    }
-    STDMETHODIMP SetSyncSource(IReferenceClock* pClock) {
-        if (m_pClock) m_pClock->Release();
-        m_pClock = pClock;
-        if (m_pClock) m_pClock->AddRef();
-        return S_OK;
-    }
-    STDMETHODIMP GetSyncSource(IReferenceClock** ppClock) {
-        if (!ppClock) return E_POINTER;
-        *ppClock = m_pClock;
-        if (m_pClock) m_pClock->AddRef();
-        return S_OK;
-    }
-
-    STDMETHODIMP EnumPins(IEnumPins** ppEnum);
-    STDMETHODIMP FindPin(LPCWSTR Id, IPin** ppPin) {
-        if (!Id || !ppPin) return E_POINTER;
-        *ppPin = nullptr;
-        if (_wcsicmp(Id, L"Input") == 0)  { *ppPin = m_in;  m_in->AddRef();  return S_OK; }
-        if (_wcsicmp(Id, L"Output") == 0) { *ppPin = m_out; m_out->AddRef(); return S_OK; }
-        return VFW_E_NOT_FOUND;
-    }
-    STDMETHODIMP QueryFilterInfo(FILTER_INFO* pInfo) {
-        if (!pInfo) return E_POINTER;
-        wcsncpy_s(pInfo->achName, _countof(pInfo->achName), kFilterName, _TRUNCATE);
-        pInfo->pGraph = m_pGraph;
-        if (m_pGraph) m_pGraph->AddRef();
-        return S_OK;
-    }
-    STDMETHODIMP JoinFilterGraph(IFilterGraph* pGraph, LPCWSTR) {
-        // Logged because "is the filter actually IN a graph?" is the single most
-        // useful fact when it is created but never receives frames.
-        LogRaw("JoinFilterGraph(%p) %s", (void*)pGraph, pGraph ? "ADDED to a graph" : "REMOVED");
-        // The tray icon exists exactly while a DLSSNR filter is in a graph, so
-        // it appears with playback and disappears when the player lets go.
-        if (pGraph && !m_trayHooked)      { m_trayHooked = true;  DlssNrTray::Instance().FilterAdded(); }
-        else if (!pGraph && m_trayHooked) { m_trayHooked = false; DlssNrTray::Instance().FilterRemoved(); }
-        if (m_pGraph) m_pGraph->Release();
-        m_pGraph = pGraph;
-        if (m_pGraph) m_pGraph->AddRef();
-        return S_OK;
-    }
-    STDMETHODIMP QueryVendorInfo(LPWSTR* pVendor) {
-        if (!pVendor) return E_POINTER;
-        const wchar_t* v = L"DLSS5Tool";
-        size_t n = (wcslen(v) + 1) * sizeof(wchar_t);
-        *pVendor = (LPWSTR)CoTaskMemAlloc(n);
-        if (!*pVendor) return E_OUTOFMEMORY;
-        memcpy(*pVendor, v, n);
-        return S_OK;
-    }
-
-    // ---- the paused refresh: SHELVED ---------------------------------------
-    //
-    // A paused graph delivers no samples, so an edit made while paused has nothing to
-    // affect -- and the frozen frame belongs to the player, not to this filter. Every
-    // mechanism a filter can reach was tried and measured; see RefreshIfNeeded() for
-    // the list. None of them make a paused picture change, so nothing is attempted any
-    // more: a paused edit only updates the engine options, and the next frame that
-    // plays carries them.
-
-    // Called by the panel/tray (any thread) right after a parameter changed.
-    static void RefreshThunk(void* ctx, bool committed) {
-        ((CDlssNrFilter*)ctx)->RequestRefresh(committed);
-    }
-
-    void RequestRefresh(bool) {
-        // The engine re-run costs 10-30 ms. Doing it on the caller's thread (which is
-        // the PANEL's own UI thread) is what made the sliders impossible to drag: the
-        // turn starts on a pool thread instead, and a second request while one is
-        // queued is simply dropped -- RefreshIfNeeded loops until the parameter
-        // revision it rendered matches the latest one.
-        if (m_shutdown) return;
-        if (m_rebuildQueued) return;
-        m_rebuildQueued = true;
-        if (!TrySubmitThreadpoolCallback(&CDlssNrFilter::PoolRebuild, this, nullptr)) {
-            m_rebuildQueued = false;
-            RefreshIfNeeded();
+        s->dropEnabled = m_engine.OptDropFrames() ? 1 : 0;
+        s->dropPct     = seen > 0 ? (float)(100.0 * (double)drp / (double)seen) : 0.0f;
+        s->dropLagMs   = m_drop.lastLagMs;
+        s->layersRequested = m_engine.OptLayerCount(); s->layersActive = dlssnr::ActiveLayers();
+        s->modelRequested  = m_engine.OptModel();      s->modelApplied = m_engine.AppliedModel();
+        s->pid = (long)GetCurrentProcessId();
+        if (m_statusDirty || reason != m_lastSentReason) {
+            m_statusDirty = false; m_lastSentReason = reason;
+            SetStatus(reason, m_statusText);
         }
     }
-
-    static VOID CALLBACK PoolRebuild(PTP_CALLBACK_INSTANCE, PVOID ctx) {
-        CDlssNrFilter* self = (CDlssNrFilter*)ctx;
-        self->m_rebuildQueued = false;
-        self->RefreshIfNeeded();
+    bool EnsurePrevWork(size_t bytes) {
+        if (m_prevWorkCap >= bytes && m_prevWork) return true;
+        BYTE* p = (BYTE*)realloc(m_prevWork, bytes);
+        if (!p) return false;
+        m_prevWork = p; m_prevWorkCap = bytes; return true;
     }
-
-    void RefreshIfNeeded() {
-        if (m_shutdown) return;
-        // The panel's 对比 view is the one place where a parameter change made while
-        // paused CAN be seen: the engine re-runs the frame the preview kept and the
-        // panel repaints from that buffer. Nothing here touches the player's graph.
-        // While playback is running the streaming path mirrors every frame anyway, so
-        // there is nothing to re-run (and doing it would just fight the live frames).
-        if (DlssNrPreviewWant() && m_state == State_Paused) {
-            // Loop until we have rendered the LATEST parameter revision: a slider drag
-            // bumps it faster than one engine run takes, and rendering a stale set and
-            // stopping is what made the right half flicker between two images.
-            for (int guard = 0; guard < 4; ++guard) {
-                const LONG rev = m_engine.ParameterRevision();
-                RebuildPreview();
-                if (m_engine.ParameterRevision() == rev) break;
-            }
-            return;
-        }
-        // SHELVED on the player's side: a parameter change made while the picture is
-        // frozen cannot be made visible there. Every path a filter can reach was
-        // measured:
-        //   * pushing a re-rendered sample -> the renderer queues it, never paints it,
-        //     and the queue flashes out on unpause;
-        //   * IMediaSeeking::SetPositions -> a paused parser returns the previous
-        //     keyframe, so the picture AND the position jump backwards;
-        //   * IMediaControl::Run() + immediate Pause() -> nothing changes at all;
-        //   * IVideoFrameStep::Step(1) -> S_OK and a frame really was delivered, but
-        //     PotPlayer does not repaint a paused picture even for its OWN "next
-        //     frame" command. That is what closed the case: the player owns the
-        //     frozen frame, so no filter-side mechanism can win.
-        // A paused edit therefore just updates the engine options; the next frame that
-        // plays carries the new parameters.
-        if (m_state == State_Paused && !m_loggedPausedEdit) {
-            m_loggedPausedEdit = true;
-            LogRaw("refresh: paused edits cannot repaint the player's picture (shelved) - "
-                   "use the panel's compare view, or resume playback");
-        }
-    }
-
-    // Re-renders the frame kept in the preview buffer with the current parameters and
-    // hands it back to the panel. This is what makes a paused edit visible at all.
-    void RebuildPreview() {
-        size_t need = 0;
-        // m_scratchIn/Out are shared with the streaming path, so the whole copy ->
-        // engine -> write-back runs under the stream lock. Without this the two paths
-        // trampled each other's buffers and the picture flickered.
-        EnterCriticalSection(&m_streamCs);
-        const int w = g_prevW;
-        const int h = g_prevH;
-        need = (size_t)(w > 0 ? w : 0) * 3 * (size_t)(h > 0 ? h : 0);
-        if (g_prevBuf && w > 0 && h > 0 && g_prevCap >= need) {
-            const size_t nv12Need = (size_t)w * h * 3 / 2;
-            bool refreshed = false;
-            // EnsureScratch MUST run before anything touches m_scratchIn/Out.
-            // It is the only place they are allocated, and the streaming path no
-            // longer calls it (the engine takes NV12 straight through), so there
-            // is no longer any earlier path that guarantees they exist. Writing
-            // the memcpy before this call crashed with 0xC0000005 on the first
-            // parameter edit made with the compare window open.
-            if (EnsureScratch(need)) {
-                EnterCriticalSection(&g_prevCs);
-                memcpy(m_scratchIn, g_prevBuf, need);
-                LeaveCriticalSection(&g_prevCs);
-
-                if (g_prevNv12Cap < nv12Need) {
-                    BYTE* nb = (BYTE*)realloc(g_prevNv12, nv12Need * 2);
-                    if (nb) { g_prevNv12 = nb; g_prevNv12Cap = nv12Need; }
-                }
-                if (g_prevNv12 && g_prevNv12Cap >= nv12Need) {
-                    BYTE* nvIn  = g_prevNv12;
-                    BYTE* nvOut = g_prevNv12 + nv12Need;
-                    Bgr24ToNv12(m_scratchIn, w, h, w, w, nvIn);
-                    if (m_engine.ProcessNv12(nvIn, w, nvIn + (size_t)w * h, w,
-                                             nvOut, w, nvOut + (size_t)w * h, w,
-                                             w, h, false)) {
-                        DlssNrToBgr24(nvOut, w, h, 3, true, w, m_scratchOut);
-                        refreshed = true;
-                    }
-                }
-            }
-            if (refreshed) {
-                EnterCriticalSection(&g_prevCs);
-                if (g_prevBuf && g_prevCap >= need) {
-                    memcpy(g_prevBuf + need, m_scratchOut, need);
-                    DlssNrPreviewTouch();
-                }
-                LeaveCriticalSection(&g_prevCs);
-            }
-        }
-        LeaveCriticalSection(&m_streamCs);
-    }
-
-    // Runs the engine (or the pure pass-through copy) for one frame. Shared by
-    // the streaming path and the paused-refresh path.
-    bool ProcessFrame(const BYTE* pSrc, BYTE* pDst, const AM_MEDIA_TYPE* mt,
-                      int w, int h, int bpp, bool isYuv, int* reasonOut) {
-        *reasonOut = kReasonNone;
-        const int inStride  = StrideOf(w, isYuv ? 1 : bpp);
-        const int outStride = inStride;
-        const int packed = w * 3;
-        const size_t need = (size_t)SampleSizeOf(mt, w, h);
-        bool done = false;
-        int reason = kReasonNone;
-        // Master switch lives in the process-wide engine so the panel can flip
-        // it live; m_cfg.enabled is only the ini snapshot taken at creation.
-        if (!m_engine.OptEnabled()) {
-            reason = kReasonDisabled;
-            NoteOnce(&m_whyDisabled, "disabled by the control panel or the ini");
-            SetStatusLocal("disabled by config/panel");
-        } else if (!m_engine.Ready()) {
-            reason = m_engine.GaveUp() ? kReasonGiveUp : kReasonNotReady;
-            NoteOnce(&m_whyNotReady, "engine not ready yet (loading, or init failed) - passing through");
-            SetStatusLocal(m_engine.GaveUp() ? "engine init FAILED (see dlssnr_dshow.log)"
-                                             : "loading model...");
-        } else if (m_engine.Width() != w || m_engine.Height() != h) {
-            reason = kReasonSizeMismatch;
-            NoteOnce(&m_whySize, "size changed since init; engine will re-init on next Pause");
-            SetStatusLocal("resolution changed since init");
-        } else if (!isYuv) {
-            // The engine is NV12-only (src/dlssnr_engine.cpp). RGB24 / RGB32
-            // frames are passed through untouched, with a reason the panel can
-            // show, rather than being half-processed.
-            reason = kReasonBpp;
-            NoteOnce(&m_whyBpp, "input is not NV12 (engine handles NV12 only) - passing through");
-            SetStatusLocal("input not NV12 - engine handles NV12 only");
-        } else {
-            // Straight through: NV12 in, NV12 out. No CPU colour conversion.
-            const BYTE* uvIn = pSrc + (size_t)inStride * h;
-            BYTE* uvOut = pDst + (size_t)outStride * h;
-            done = m_engine.ProcessNv12(pSrc, inStride, uvIn, inStride,
-                                        pDst, outStride, uvOut, outStride,
-                                        w, h, m_needReset != 0);
-            if (done) {
-                m_needReset = false;
-            } else {
-                reason = kReasonProcessFail;
-                SetStatusLocal("engine error - passing through");
-            }
-        }
-        if (!done) {
-            // pass-through (engine not ready / disabled / failure): copy entire
-            // frames so the output is bit-identical to the input.
-            if (inStride == outStride) {
-                memcpy(pDst, pSrc, need);
-            } else {
-                const int rowBytes = (isYuv) ? inStride : packed;
-                for (int y = 0; y < h; ++y)
-                    memcpy(pDst + (size_t)y * outStride, pSrc + (size_t)y * inStride, rowBytes);
-            }
-        }
-        *reasonOut = reason;
-        return done;
-    }
-
-    // ---- late-frame policy --------------------------------------------------
-    //
-    // Why this exists: DoReceive() is synchronous, so one input frame costs one
-    // engine run ON THE SOURCE'S STREAMING THREAD. When that costs more than the
-    // frame interval -- measured: 34.7 ms against 4K60's 16.7 ms budget, 17.7 ms
-    // against 2560x1440p120's 8.3 ms -- the video branch advances at 1/cost fps
-    // while the audio renderer follows the reference clock. Every frame is then
-    // delivered late, and the lateness ADDS UP: the picture slides further behind
-    // the sound the longer the file plays, which is the "slow motion" symptom.
-    //
-    // Dropping does not shift anything: the frames that ARE delivered keep their
-    // original timestamps, so the renderer still shows them at the right
-    // wall-clock moment. The offset stops growing and settles at about one engine
-    // run -- the unavoidable latency of a pipeline that costs that much per frame.
-    //
-    // Judged against the reference clock (IReferenceClock, already stored by
-    // SetSyncSource), because that is what the audio and video renderers both
-    // schedule to.
-    //
-    // The anchor is re-taken on the first frame of every segment, so nothing here
-    // assumes when the graph started relative to the clock, and a paused-then-run
-    // graph (where Run()'s tStart can be seconds away from the first frame) is
-    // handled: the anchor frame DEFINES "on time", and every frame after it is
-    // measured as growth relative to that.
-    static const long           kMaxConsecDrops = 12;        // starvation guard
-    static const REFERENCE_TIME kReanchorTicks  = 20000000;  // 2 s: clock jumped
-
-    void ReanchorDropClock(REFERENCE_TIME now, REFERENCE_TIME ts) {
-        m_dropSeedValid  = true;
-        m_dropSeedClock  = now;
-        m_dropSeedStream = ts;
-        m_minLag         = 0;
-        m_consecDrops    = 0;
-    }
-
-    // Called from Stop/Pause/Run and on every new segment: the next frame is the
-    // anchor again (its timestamps belong to a different timeline).
-    void ForgetDropAnchor() { m_dropSeedValid = false; m_minLag = 0; }
-
-    // The interval the stream really has: what we MEASURED once two frames have
-    // arrived, or what the media type declares before that. The declared value
-    // alone is not enough -- AvgTimePerFrame is 0 for VFR and a re-timing
-    // decoder moves it -- but it is a better starting point than a guess.
-    REFERENCE_TIME EffectiveFrameInterval() {
-        if (m_frameInterval > 0) return m_frameInterval;
-        return FrameIntervalOf(m_in ? m_in->MediaType() : nullptr);
-    }
-
-    // Allowed lateness at the moment a frame is handed to the engine.
-    REFERENCE_TIME DropBudgetTicks() {
-        const REFERENCE_TIME cost = (REFERENCE_TIME)(m_engine.LastProcessMs() * 10000.0);
-        // Auto: engine cost + one frame interval. The same cost is added on the
-        // other side of the comparison in ShouldDropLateFrame(), so this reduces
-        // to "more than one frame interval behind" -- it adapts to whatever the
-        // engine currently costs instead of hard-coding today's 4K number.
-        const REFERENCE_TIME autoBudget = cost + EffectiveFrameInterval();
-        const int ms = m_engine.OptMaxLagMs();
-        if (ms <= 0) return autoBudget;
-        // "maxlagms" is a ceiling on how much extra lateness is tolerated, so it
-        // can only ever make the policy MORE tolerant. Asking for less than one
-        // engine run would mean dropping nearly every frame (a frame that costs
-        // 34 ms can never be only 10 ms late and still be shown on time), which
-        // is a slideshow, not a setting -- so the auto value is the floor.
-        const REFERENCE_TIME want = (REFERENCE_TIME)ms * 10000;
-        return want > autoBudget ? want : autoBudget;
-    }
-
-    bool ShouldDropLateFrame(IMediaSample* pIn, int w, int h, bool isYuv) {
-        // The switch can be flipped from the panel or the tray while a file plays.
-        // The anchor from before the change would look like a burst of lateness,
-        // so start over; a stale anchor is also what the 2 s guard below catches.
-        const bool on = m_engine.OptDropFrames();
-        if (on != m_dropWasOn) { m_dropWasOn = on; ForgetDropAnchor(); }
-        // Only when the engine is what limits the rate. In pass-through a frame
-        // costs a memcpy, which keeps up with any rate we accept, so dropping
-        // there would throw picture away for nothing.
-        if (!on) return false;
-        if (!m_engine.OptEnabled() || !m_engine.Ready()) return false;
-        if (!isYuv || m_engine.Width() != w || m_engine.Height() != h) return false;
-        if (m_state != State_Running) return false;   // a paused graph sends none
-        if (!m_pClock) return false;                  // nothing to judge against
-        if (pIn->IsPreroll() == S_OK) return false;   // the renderer needs this one
-
-        REFERENCE_TIME ts = 0, te = 0;
-        if (pIn->GetTime(&ts, &te) != S_OK) return false;   // no timestamp to judge
-
-        // The yardstick is the interval the stream really has: AvgTimePerFrame is
-        // a starting guess, but it is 0 for VFR and a re-timing decoder moves it.
-        if (m_lastTsValid && ts > m_lastTs) {
-            const REFERENCE_TIME d = ts - m_lastTs;
-            if (d >= 10000 && d <= 10000000) {          // ignore seek-sized gaps
-                m_frameInterval = (m_frameInterval <= 0)
-                                ? d : (REFERENCE_TIME)((m_frameInterval * 7 + d) / 8);
-            }
-        }
-        m_lastTs = ts; m_lastTsValid = true;
-
-        REFERENCE_TIME now = 0;
-        if (FAILED(m_pClock->GetTime(&now))) return false;
-
-        if (!m_dropSeedValid || pIn->IsDiscontinuity() == S_OK) {
-            ReanchorDropClock(now, ts);
-            return false;                       // the anchor frame is always sent
-        }
-
-        // Positive = this frame should already have been on screen `lag` ago.
-        const REFERENCE_TIME lag = (now - m_dropSeedClock) - (ts - m_dropSeedStream);
-        if (lag < m_minLag) m_minLag = lag;
-        const REFERENCE_TIME rel = lag - m_minLag;
-        m_dropLagMs = (float)((double)rel / 10000.0);
-
-        // A clock jump would otherwise make every frame for the rest of the
-        // session look hopeless; the starvation guard is no substitute for
-        // noticing that the anchor itself is wrong.
-        if (rel > kReanchorTicks) {
-            LogRaw("filter: drop policy re-anchored (lag %.1f ms - clock jumped?)",
-                   (double)rel / 10000.0);
-            ReanchorDropClock(now, ts);
-            return false;
-        }
-
-        // Starvation guard: if the judgement is ever wrong -- a bad anchor, a
-        // source that lies about its timestamps -- this keeps the picture moving
-        // (as a visible stutter) instead of freezing it forever.
-        if (m_consecDrops >= kMaxConsecDrops) return false;
-
-        const REFERENCE_TIME cost = (REFERENCE_TIME)(m_engine.LastProcessMs() * 10000.0);
-        return rel + cost > DropBudgetTicks();
-    }
-
-    // ---- streaming: the engine lives here ----
-    HRESULT DoReceive(IMediaSample* pIn) {
-        if (!pIn) return E_POINTER;
-        // Flush / stop contract: while the graph is flushing (seek, stop, graph
-        // teardown) the correct answer is E_ABORT -- return immediately instead
-        // of blocking the source's streaming thread inside the engine. Without
-        // this, a seek waited for a full engine call and the player stalled.
-        // Diagnostic: does the graph keep pushing frames while the player says
-        // it is paused? That single fact decides how a live parameter change can
-        // be made visible on a frozen picture.
-        if (m_state != State_Running) {
-            if (m_framesWhilePaused == 0 || (m_framesWhilePaused % 30) == 0)
-                LogRaw("filter: frame %d arrived while state=%d (paused=%d)",
-                       m_framesWhilePaused + 1, (int)m_state, (int)State_Paused);
-            ++m_framesWhilePaused;
-        }
-        if (m_flushing) {
-            if (m_droppedFlush++ == 0) LogRaw("filter: dropping frames while flushing");
-            return E_ABORT;
-        }
-        if (m_state == State_Stopped) {
-            if (m_droppedStopped++ == 0) LogRaw("filter: dropping frames while stopped");
-            return S_FALSE;   // discard, do not process
-        }
-        const AM_MEDIA_TYPE* mt = m_in->MediaType();
-        if (!mt) return VFW_E_NOT_CONNECTED;
-
-        int w = 0, h = 0;
-        m_in->Geometry(&w, &h);
-        if (w <= 0 || h <= 0) return E_UNEXPECTED;
-        const bool isYuv = IsYuvType(mt);
-        const int bpp    = BytesPerPixel(mt);
-        const size_t need = (size_t)SampleSizeOf(mt, w, h);
-
-        // Pick up panel changes BEFORE processing so they take effect on this
-        // very frame instead of the next one.
-        ApplyRequests();
-
-        // ---- late-frame policy: decide BEFORE spending 34 ms on the frame ----
-        // That is the point of doing it here: a dropped frame costs nothing,
-        // whereas deciding after the engine run would still leave the graph behind.
-        if (ShouldDropLateFrame(pIn, w, h, isYuv)) {
-            if (InterlockedIncrement(&m_droppedLate) == 1) {
-                char buf[160];
-                _snprintf_s(buf, sizeof(buf), _TRUNCATE,
-                            "ACTIVE %dx%d  %.1f ms/frame  dropping late frames",
-                            w, h, m_engine.LastProcessMs());
-                SetStatusLocal(buf);
-                const REFERENCE_TIME iv = EffectiveFrameInterval();
-                LogRaw("filter: dropping late frames at %dx%d -- engine %.1f ms/frame "
-                       "against a %.1f ms interval (%d fps in, ~%d fps out)",
-                       w, h, m_engine.LastProcessMs(), (double)iv / 10000.0,
-                       (int)(10000000.0 / iv + 0.5),
-                       m_engine.LastProcessMs() > 0.0
-                           ? (int)(1000.0 / m_engine.LastProcessMs() + 0.5) : 0);
-            }
-            ++m_consecDrops;
-            // Counts as a frame SEEN but neither processed nor passed through:
-            // the panel shows those in its own column.
-            PublishTelemetry(w, h, bpp, false, kReasonNone, true);
-            return S_OK;      // consumed and discarded: no engine run, no delivery
-        }
-        m_consecDrops = 0;
-
-        BYTE* pSrc = nullptr;
-        if (FAILED(pIn->GetPointer(&pSrc)) || !pSrc) return E_UNEXPECTED;
-
-        // A paused graph delivers nothing, so remember the timestamp of the frame on
-        // screen: a later parameter edit repositions the graph to it and runs it
-        // again, and the engine re-runs on the way through (see CueCurrentFrame).
-        // get an output sample from our allocator
-        if (!m_out->Allocator()) return VFW_E_NOT_CONNECTED;
-        IMediaSample* pOut = nullptr;
-        HRESULT hr = m_out->Allocator()->GetBuffer(&pOut, nullptr, nullptr, 0);
-        if (FAILED(hr) || !pOut) return hr;
-
-        BYTE* pDst = nullptr;
-        hr = pOut->GetPointer(&pDst);
-        if (FAILED(hr) || !pDst) { pOut->Release(); return hr; }
-
-        if (pOut->GetSize() < (long)need) { pOut->Release(); return E_UNEXPECTED; }
-
-        // ---- run the engine, or pass through ----
-        // The engine only speaks tightly packed BGR24, so:
-        //   * RGB24 input is already in that layout -- pass the pointer straight
-        //     in when the stride happens to be packed (the common case), else
-        //     gather the rows first.
-        //   * NV12/YUV input is converted into the staging buffer, processed,
-        //     then converted back. Chroma is subsampled, so "processed" YUV does
-        //     not round-trip bit-exactly; that is inherent to 4:2:0, not a bug.
-        int reason = kReasonNone;
-        bool done = false;
-        {
-            // Serialized against the paused-refresh path (shared scratch buffers
-            // and engine temporal history).
-            EnterCriticalSection(&m_streamCs);
-            done = ProcessFrame(pSrc, pDst, mt, w, h, bpp, isYuv, &reason);
-            LeaveCriticalSection(&m_streamCs);
-        }
-
-        // ---- timestamps / flags ----
-        REFERENCE_TIME tStart = 0, tStop = 0;
-        if (SUCCEEDED(pIn->GetTime(&tStart, &tStop))) pOut->SetTime(&tStart, &tStop);
-        if (SUCCEEDED(pIn->GetMediaTime(&tStart, &tStop))) pOut->SetMediaTime(&tStart, &tStop);
-        pOut->SetSyncPoint(pIn->IsSyncPoint() == S_OK);
-        pOut->SetPreroll(pIn->IsPreroll() == S_OK);
-        pOut->SetDiscontinuity(pIn->IsDiscontinuity() == S_OK);
-        pOut->SetActualDataLength((long)need);
-
-        // Feed the panel's comparison preview while it is open (pure bookkeeping:
-        // nothing here touches the player's graph).
-        DlssNrPreviewFrame(pSrc, pDst, w, h, bpp, isYuv, StrideOf(w, isYuv ? 1 : bpp));
-
-        IPin* pDown = m_out->Connected();
-        if (!pDown) { pOut->Release(); return VFW_E_NOT_CONNECTED; }
-        // Re-check before delivering: a flush that started while the engine was
-        // running makes this sample worthless, and pushing it downstream would
-        // undo the renderer's flush.
-        if (m_flushing) { pOut->Release(); return E_ABORT; }
-        IMemInputPin* pSink = nullptr;
-        hr = pDown->QueryInterface(IID_IMemInputPin, (void**)&pSink);
-        if (SUCCEEDED(hr) && pSink) hr = pSink->Receive(pOut);
-        if (pSink) pSink->Release();
-        pOut->Release();
-
-        // Publish telemetry / pick up panel changes once per frame.
-        if (done) {
-            char buf[128];
-            _snprintf_s(buf, sizeof(buf), _TRUNCATE, "ACTIVE %dx%d  %.1f ms/frame",
-                        w, h, m_engine.LastProcessMs());
-            SetStatusLocal(buf);
-        }
-        PublishTelemetry(w, h, bpp, done, reason);
-        return hr;
-    }
-
-    void OnInputConnected() {
-        // Remember the negotiated type on the FILTER, not just on the pin.
-        //
-        // The input pin clears its own media type when it is disconnected
-        // (CPinBase::DisconnectInternal), and players probe the graph by
-        // disconnecting and reconnecting the input several times in a row. If the
-        // output's type lived only on the input pin, every probe left the output
-        // reporting "0 types" and the player removed the filter from the graph.
-        // Holding the last negotiated type here makes the output's answer stable
-        // across the whole probe sequence.
-        if (m_in && m_in->MediaType()) {
-            FreeMediaType(m_lastType);
-            CopyMediaType(m_lastType, m_in->MediaType());
-            m_hasLastType = true;
-        }
-        LogRaw("input connected -> output type = %s",
-               (m_in && m_in->MediaType()) ? DescribeType(m_in->MediaType()).c_str()
-                                           : "(none)");
-    }
-
-    void OnInputDisconnected() {
-        // The filter deliberately KEEPS m_lastType here; see OnInputConnected().
-        // A transform filter's output type is its input type, and surviving the
-        // disconnect is what makes the output pin usable during a player's
-        // connect/probe/reconnect cycle.
-        m_needReset = true;
-    }
-    void OnInputFlush() {
-        // Forwarded from the upstream pin when the graph flushes (seek, stop).
-        m_flushing = true;
-        m_needReset = true;
-        m_droppedFlush = 0;
-        LogRaw("filter: BeginFlush (state=%d)", (int)m_state);
-        ForwardFlush(true);
-    }
-    // Remember the segment: the paused refresh replays it, which is the sequence
-    // a renderer accepts while paused (same as after a seek).
-    void OnInputNewSegment(REFERENCE_TIME tStart, REFERENCE_TIME tStop, double rate) {
-        m_segStart = tStart;
-        m_segStop = tStop;
-        m_segRate = rate;
-        m_segValid = true;
-        ForgetDropAnchor();       // a seek/rate change restarts stream time
-        ForwardSegment(tStart, tStop, rate);
-    }
-
-    void ForwardSegment(REFERENCE_TIME tStart, REFERENCE_TIME tStop, double rate) {
-        if (!m_out) return;
-        m_out->NewSegment(tStart, tStop, rate);
-    }
-
-    void OnInputEndFlush() {
-        m_flushing = false;
-        m_needReset = true;
-        m_droppedStopped = 0;
-        LogRaw("filter: EndFlush (state=%d)", (int)m_state);
-        ForwardFlush(false);
-    }
-
-    // The renderer must see the same flush the source sent us, otherwise it
-    // keeps waiting for a sample that the flush is supposed to discard.
-    void ForwardFlush(bool begin) {
-        if (!m_out) return;
-        if (begin) m_out->BeginFlush();
-        else       m_out->EndFlush();
-    }
-
-    // The last negotiated type, retained across input disconnects.
-    const AM_MEDIA_TYPE* LastType() const { return m_hasLastType ? &m_lastType : nullptr; }
-
-    // Packed staging buffers, used only when the DirectShow stride is padded.
-    bool EnsureScratch(size_t bytes) {
-        if (m_scratchCap >= bytes && m_scratchIn && m_scratchOut) return true;
-        BYTE* a = (BYTE*)realloc(m_scratchIn, bytes);
-        if (!a) return false;
-        m_scratchIn = a;
-        BYTE* b = (BYTE*)realloc(m_scratchOut, bytes);
-        if (!b) return false;
-        m_scratchOut = b;
-        m_scratchCap = bytes;
-        return true;
-    }
-
-private:
-    LONG          m_ref;
-    FILTER_STATE  m_state;
-    IFilterGraph* m_pGraph;
-    IReferenceClock* m_pClock;
-    CInputPin*    m_in;
-    COutputPin*   m_out;
-    Config        m_cfg;
-    // Shared process-wide engine (see Engine::Instance). A reference, not a
-    // value: every filter instance must drive the SAME NGX session.
-    Engine&       m_engine;
-    volatile bool m_needReset;
-    // Set from Stop()/BeginFlush() (graph threads) and cleared by Pause()/Run()/
-    // EndFlush(); DoReceive() checks it and answers E_ABORT while it is set.
-    volatile bool m_flushing = false;
-    // Diagnostics for "can a parameter change be seen while paused": how many
-    // frames the graph pushes while we are not running, and how many we drop.
-    volatile long m_framesWhilePaused = 0;
-    volatile long m_droppedFlush = 0;
-    volatile long m_droppedStopped = 0;
-
-    // ---- late-frame policy state (see ShouldDropLateFrame) ----
-    bool           m_dropSeedValid  = false;  // is there an anchor to judge against
-    REFERENCE_TIME m_dropSeedClock  = 0;      // clock when the anchor frame arrived
-    REFERENCE_TIME m_dropSeedStream = 0;      // that frame's presentation time
-    REFERENCE_TIME m_minLag         = 0;      // smallest lag seen since the anchor
-    REFERENCE_TIME m_lastTs         = 0;      // previous input timestamp
-    REFERENCE_TIME m_frameInterval  = 0;      // MEASURED input frame interval (EMA)
-    bool           m_lastTsValid    = false;
-    volatile long  m_consecDrops    = 0;      // starvation-guard counter
-    volatile long  m_droppedLate    = 0;      // frames this policy dropped
-    volatile float m_dropLagMs      = 0.0f;   // last measured lateness (telemetry)
-    bool           m_dropWasOn      = false;  // switch state at the previous frame
-
-    // ---- the paused refresh (see StepOneFrame) ----
-    volatile bool m_refreshQueued = false;
-    bool          m_loggedPausedEdit = false;   // one log line per session
-    volatile bool m_rebuildQueued = false;      // one preview re-run at a time
-    volatile bool m_shutdown = false;
-    // Last segment seen upstream; replayed before a paused refresh.
-    REFERENCE_TIME m_segStart = 0, m_segStop = 0;
-    double         m_segRate = 1.0;
-    bool           m_segValid = false;
-    // Serializes frame processing between the streaming path and the refresh.
-    CRITICAL_SECTION m_streamCs{};
-    bool          m_streamCsInit = false;
-    BYTE*         m_scratchIn;
-    BYTE*         m_scratchOut;
-    size_t        m_scratchCap;
-    // Last negotiated input type, retained across disconnects so the output pin
-    // keeps reporting a usable type while a player probes the graph.
-    AM_MEDIA_TYPE m_lastType;
-    bool          m_hasLastType = false;
-    bool          m_trayHooked  = false;
-    // Silent pass-through is the worst failure mode: the user sees "no effect"
-    // with no clue why. Log each distinct reason exactly once per session.
-    bool          m_whyDisabled  = false;
-    bool          m_whyBpp       = false;
-    bool          m_whyNotReady  = false;
-    bool          m_whySize      = false;
-    // live control channel
-    long          m_lastSeq      = 0;
-    char          m_statusText[128] = "starting up";
-
     void SetStatusLocal(const char* s) {
-        strncpy_s(m_statusText, sizeof(m_statusText), s, _TRUNCATE);
+        if (strcmp(m_statusText, s) != 0) { strncpy_s(m_statusText, sizeof(m_statusText), s, _TRUNCATE); m_statusDirty = true; }
     }
-
-    static void NoteOnce(bool* flag, const char* msg) {
-        if (*flag) return;
-        *flag = true;
-        LogRaw("passthrough: %s", msg);
-    }
+    LONG             m_ref = 1;
+    FILTER_STATE     m_state = State_Stopped;
+    IFilterGraph*    m_pGraph = nullptr;
+    IReferenceClock* m_pClock = nullptr;
+    CInputPin*       m_in = nullptr;
+    COutputPin*      m_out = nullptr;
+    Config           m_cfg;
+    Engine&          m_engine;
+    volatile bool    m_needReset = true, m_flushing = false, m_shutdown = false;
+    dlssnr::DropPolicy m_drop;
+    bool             m_dropWasOn = false;
+    volatile long    m_droppedLate = 0;
+    // 2-stage async pipeline: Stage 2 (CompleteThread) -> Stage 3 (DeliveryThread)
+    SRWLOCK            m_gpuLock = SRWLOCK_INIT, m_delivLock = SRWLOCK_INIT;
+    CONDITION_VARIABLE m_gpuCvReady = CONDITION_VARIABLE_INIT, m_gpuCvSpace = CONDITION_VARIABLE_INIT, m_gpuCvEmpty = CONDITION_VARIABLE_INIT;
+    CONDITION_VARIABLE m_delivCvReady = CONDITION_VARIABLE_INIT, m_delivCvSpace = CONDITION_VARIABLE_INIT, m_delivCvEmpty = CONDITION_VARIABLE_INIT;
+    PipeJob            m_gpuQ[dlssnr::kPipeSlots]{}, m_delivQ[kDelivCap]{};
+    int                m_gpuHead = 0, m_gpuTail = 0, m_gpuCount = 0;
+    int                m_delivHead = 0, m_delivTail = 0, m_delivCount = 0;
+    bool               m_compBusy = false, m_delivBusy = false;
+    volatile bool      m_pipeDiscard = false, m_pipeQuit = false;
+    HANDLE             m_compThread = nullptr, m_delivThread = nullptr;
+    volatile HRESULT   m_pipeLastHr = S_OK;
+    bool   m_profPrevValid = false;
+    double m_profPrevDone = 0.0, m_profPeriod = 0.0, m_profSub = 0.0, m_profComp = 0.0, m_profDeliv = 0.0, m_profHw = 0.0;
+    int    m_profCount = 0, m_profDrops = 0;
+    volatile LONG    m_rebuildQueued = 0;
+    CRITICAL_SECTION m_streamCs{};
+    BYTE*            m_prevWork = nullptr; size_t m_prevWorkCap = 0;
+    AM_MEDIA_TYPE    m_lastType{};
+    bool             m_hasLastType = false, m_pendingOutMt = false, m_trayHooked = false, m_statusDirty = true;
+    long             m_lastSeq = 0;
+    unsigned int     m_statusTick = 0;
+    int              m_lastPubReason = -1, m_lastSentReason = -1;
+    char             m_statusText[128] = "starting up";
 };
-
-void CInputPin::OnConnected()     { if (m_pFilter) m_pFilter->OnInputConnected(); }
+void    CInputPin::OnConnected()     { if (m_pFilter) m_pFilter->OnInputConnected(); }
 HRESULT CInputPin::DoReceive(IMediaSample* p) { return m_pFilter ? m_pFilter->DoReceive(p) : E_UNEXPECTED; }
-HRESULT CInputPin::OnBeginFlush() { if (m_pFilter) m_pFilter->OnInputFlush(); return S_OK; }
-HRESULT CInputPin::OnEndFlush()   { if (m_pFilter) m_pFilter->OnInputEndFlush(); return S_OK; }
-HRESULT CInputPin::OnNewSegment(REFERENCE_TIME tStart, REFERENCE_TIME tStop, double rate) {
-    if (m_pFilter) m_pFilter->OnInputNewSegment(tStart, tStop, rate);
-    return S_OK;
-}
-void    CInputPin::OnDisconnected() {
-    if (m_pFilter) m_pFilter->OnInputDisconnected();
-    SetAllocator(nullptr);
-}
-
-// The output pin derives its type from the input pin on every query, so a
-// disconnect/reconnect probe by a player can never leave it reporting "no type".
-// Defined here because CDlssNrFilter is only forward-declared at the class body.
+HRESULT CInputPin::OnEndOfStream()   { return m_pFilter ? m_pFilter->OnInputEndOfStream() : S_OK; }
+HRESULT CInputPin::OnBeginFlush()    { if (m_pFilter) m_pFilter->OnInputFlush(); return S_OK; }
+HRESULT CInputPin::OnEndFlush()      { if (m_pFilter) m_pFilter->OnInputEndFlush(); return S_OK; }
+HRESULT CInputPin::OnNewSegment(REFERENCE_TIME s, REFERENCE_TIME e, double r) { if (m_pFilter) m_pFilter->OnInputNewSegment(s, e, r); return S_OK; }
+void    CInputPin::OnDisconnected()  { if (m_pFilter) m_pFilter->OnInputDisconnected(); SetAllocator(nullptr); }
 const AM_MEDIA_TYPE* COutputPin::MediaType() const {
     if (!m_pFilter) return nullptr;
-    // Prefer the input pin's live type; fall back to the type the filter
-    // retained across disconnects. Both are needed: the live one is
-    // authoritative while connected, the retained one keeps the output usable
-    // during a player's disconnect/reconnect probing.
-    CInputPin* in = m_pFilter->Input();
-    const AM_MEDIA_TYPE* live = in ? in->MediaType() : nullptr;
+    const auto* live = m_pFilter->Input() ? m_pFilter->Input()->MediaType() : nullptr;
     return live ? live : m_pFilter->LastType();
 }
-
 // ---------------------------------------------------------------------------
-// IEnumPins
+// IEnumPins (overflow-safe Skip) + ClassFactory + Registration + DllMain
 // ---------------------------------------------------------------------------
 class CEnumPins : public IEnumPins {
 public:
-    CEnumPins(CDlssNrFilter* f) : m_ref(1), m_pos(0) { m_pins[0] = f->Input(); m_pins[1] = f->Output(); }
+    explicit CEnumPins(CDlssNrFilter* f) : m_ref(1), m_pos(0) { m_pins[0] = f->Input(); m_pins[1] = f->Output(); }
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IEnumPins) { *ppv = this; AddRef(); return S_OK; }
         *ppv = nullptr; return E_NOINTERFACE;
     }
-    STDMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_ref); }
-    STDMETHODIMP_(ULONG) Release() {
-        LONG r = InterlockedDecrement(&m_ref);
-        if (r == 0) delete this;
-        return r;
-    }
+    STDMETHODIMP_(ULONG) AddRef()  { return InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() { LONG r = InterlockedDecrement(&m_ref); if (r == 0) delete this; return r; }
     STDMETHODIMP Next(ULONG c, IPin** pp, ULONG* fetched) {
         if (!pp) return E_POINTER;
-        ULONG n = 0;
-        while (n < c && m_pos < 2) {
-            pp[n] = m_pins[m_pos];
-            pp[n]->AddRef();
-            ++n; ++m_pos;
-        }
-        if (fetched) *fetched = n;
-        return (n == c) ? S_OK : S_FALSE;
+        ULONG n = 0; while (n < c && m_pos < 2) { pp[n] = m_pins[m_pos++]; pp[n++]->AddRef(); }
+        if (fetched) *fetched = n; return (n == c) ? S_OK : S_FALSE;
     }
-    STDMETHODIMP Skip(ULONG c) { m_pos += c; return (m_pos <= 2) ? S_OK : S_FALSE; }
+    STDMETHODIMP Skip(ULONG c) { const ULONG rem = (m_pos <= 2) ? (2u - m_pos) : 0; if (c > rem) { m_pos = 2; return S_FALSE; } m_pos += c; return S_OK; }
     STDMETHODIMP Reset() { m_pos = 0; return S_OK; }
     STDMETHODIMP Clone(IEnumPins** pp) {
         if (!pp) return E_POINTER;
-        CEnumPins* p = new CEnumPins(m_pins[0], m_pins[1]);
-        p->m_pos = m_pos;
-        *pp = p; return S_OK;
+        auto* p = new CEnumPins(m_pins[0], m_pins[1]); p->m_pos = m_pos; *pp = p; return S_OK;
     }
 private:
     CEnumPins(IPin* a, IPin* b) : m_ref(1), m_pos(0) { m_pins[0] = a; m_pins[1] = b; }
     LONG m_ref; ULONG m_pos; IPin* m_pins[2];
 };
-
-STDMETHODIMP CDlssNrFilter::EnumPins(IEnumPins** ppEnum) {
-    if (!ppEnum) return E_POINTER;
-    *ppEnum = new CEnumPins(this);
-    return *ppEnum ? S_OK : E_OUTOFMEMORY;
+STDMETHODIMP CDlssNrFilter::EnumPins(IEnumPins** pp) {
+    if (!pp) return E_POINTER;
+    *pp = new CEnumPins(this); return *pp ? S_OK : E_OUTOFMEMORY;
 }
-
-// ---------------------------------------------------------------------------
-// class factory + COM exports
-// ---------------------------------------------------------------------------
 class CClassFactory : public IClassFactory {
 public:
-    explicit CClassFactory(const CLSID& clsid) : m_ref(1), m_clsid(clsid) {}
+    explicit CClassFactory(const CLSID& id) : m_ref(1), m_clsid(id) {}
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IClassFactory) { *ppv = this; AddRef(); return S_OK; }
         *ppv = nullptr; return E_NOINTERFACE;
     }
-    STDMETHODIMP_(ULONG) AddRef() { return InterlockedIncrement(&m_ref); }
-    STDMETHODIMP_(ULONG) Release() {
-        LONG r = InterlockedDecrement(&m_ref);
-        if (r == 0) delete this;
-        return r;
-    }
-    STDMETHODIMP CreateInstance(IUnknown* pUnkOuter, REFIID riid, void** ppv) {
+    STDMETHODIMP_(ULONG) AddRef()  { return InterlockedIncrement(&m_ref); }
+    STDMETHODIMP_(ULONG) Release() { LONG r = InterlockedDecrement(&m_ref); if (r == 0) delete this; return r; }
+    STDMETHODIMP CreateInstance(IUnknown* pOuter, REFIID riid, void** ppv) {
         if (!ppv) return E_POINTER;
-        if (pUnkOuter) return CLASS_E_NOAGGREGATION;
-        IUnknown* p = nullptr;
-        if (IsEqualCLSID(m_clsid, CLSID_DlssNrFilter)) {
-            // Cast through the concrete interface: the filter implements two
-            // IUnknown-derived interfaces, so an implicit conversion is ambiguous.
-            p = static_cast<IBaseFilter*>(new CDlssNrFilter());
-        } else if (IsEqualCLSID(m_clsid, CLSID_DlssNrPage)) {
-            p = static_cast<IPropertyPage*>(new CDlssNrPage());
-        } else {
-            return CLASS_E_CLASSNOTAVAILABLE;
-        }
-        if (!p) return E_OUTOFMEMORY;
-        HRESULT hr = p->QueryInterface(riid, ppv);
-        p->Release();
-        return hr;
+        if (pOuter) return CLASS_E_NOAGGREGATION;
+        IUnknown* p = IsEqualCLSID(m_clsid, CLSID_DlssNrFilter) ? static_cast<IUnknown*>(static_cast<IBaseFilter*>(new CDlssNrFilter()))
+                    : (IsEqualCLSID(m_clsid, CLSID_DlssNrPage)   ? static_cast<IUnknown*>(static_cast<IPropertyPage*>(new CDlssNrPage())) : nullptr);
+        if (!p) return CLASS_E_CLASSNOTAVAILABLE;
+        HRESULT hr = p->QueryInterface(riid, ppv); p->Release(); return hr;
     }
-    STDMETHODIMP LockServer(BOOL bLock) {
-        if (bLock) InterlockedIncrement(&g_lockCount);
-        else       InterlockedDecrement(&g_lockCount);
-        return S_OK;
-    }
+    STDMETHODIMP LockServer(BOOL b) { if (b) InterlockedIncrement(&g_lockCount); else InterlockedDecrement(&g_lockCount); return S_OK; }
 private:
-    LONG  m_ref;
-    CLSID m_clsid;
+    LONG m_ref; CLSID m_clsid;
 };
-
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
     if (!ppv) return E_POINTER;
-    if (!IsEqualCLSID(rclsid, CLSID_DlssNrFilter) &&
-        !IsEqualCLSID(rclsid, CLSID_DlssNrPage)) return CLASS_E_CLASSNOTAVAILABLE;
-    CClassFactory* p = new CClassFactory(rclsid);
-    if (!p) return E_OUTOFMEMORY;
-    HRESULT hr = p->QueryInterface(riid, ppv);
-    p->Release();
-    return hr;
+    if (!IsEqualCLSID(rclsid, CLSID_DlssNrFilter) && !IsEqualCLSID(rclsid, CLSID_DlssNrPage)) return CLASS_E_CLASSNOTAVAILABLE;
+    auto* p = new CClassFactory(rclsid); HRESULT hr = p->QueryInterface(riid, ppv); p->Release(); return hr;
 }
-
-STDAPI DllCanUnloadNow() {
-    return (g_lockCount == 0) ? S_OK : S_FALSE;
-}
-
-// ---------------------------------------------------------------------------
-// registration
-// ---------------------------------------------------------------------------
+STDAPI DllCanUnloadNow() { return (g_lockCount == 0) ? S_OK : S_FALSE; }
 static HRESULT RegisterOneClsid(REFCLSID id, const wchar_t* desc, bool reg) {
-    wchar_t clsid[64];
+    wchar_t clsid[64], key[MAX_PATH], dll[MAX_PATH];
     StringFromGUID2(id, clsid, _countof(clsid));
-    wchar_t key[MAX_PATH];
     _snwprintf_s(key, _countof(key), _TRUNCATE, L"CLSID\\%s", clsid);
-
-    if (!reg) {
-        RegDeleteKeyW(HKEY_CLASSES_ROOT, key);
-        return S_OK;
-    }
+    if (!reg) { RegDeleteTreeW(HKEY_CLASSES_ROOT, key); return S_OK; }
     HKEY hk = nullptr;
-    if (RegCreateKeyExW(HKEY_CLASSES_ROOT, key, 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) != ERROR_SUCCESS)
-        return E_FAIL;
-    RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)desc,
-                   (DWORD)((wcslen(desc) + 1) * sizeof(wchar_t)));
+    if (RegCreateKeyExW(HKEY_CLASSES_ROOT, key, 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) != ERROR_SUCCESS) return E_FAIL;
+    RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)desc, (DWORD)((wcslen(desc) + 1) * sizeof(wchar_t)));
     RegCloseKey(hk);
-
     _snwprintf_s(key, _countof(key), _TRUNCATE, L"CLSID\\%s\\InprocServer32", clsid);
-    if (RegCreateKeyExW(HKEY_CLASSES_ROOT, key, 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) != ERROR_SUCCESS)
-        return E_FAIL;
-    wchar_t dll[MAX_PATH];
+    if (RegCreateKeyExW(HKEY_CLASSES_ROOT, key, 0, nullptr, 0, KEY_WRITE, nullptr, &hk, nullptr) != ERROR_SUCCESS) return E_FAIL;
     _snwprintf_s(dll, _countof(dll), _TRUNCATE, L"%s\\dlssnr_dshow.dll", g_dir);
-    RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)dll,
-                   (DWORD)((wcslen(dll) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, nullptr, 0, REG_SZ, (const BYTE*)dll, (DWORD)((wcslen(dll) + 1) * sizeof(wchar_t)));
     const wchar_t* tm = L"Both";
-    RegSetValueExW(hk, L"ThreadingModel", 0, REG_SZ, (const BYTE*)tm,
-                   (DWORD)((wcslen(tm) + 1) * sizeof(wchar_t)));
+    RegSetValueExW(hk, L"ThreadingModel", 0, REG_SZ, (const BYTE*)tm, (DWORD)((wcslen(tm) + 1) * sizeof(wchar_t)));
     RegCloseKey(hk);
     return S_OK;
 }
-
-// Both COM objects must be registered: the filter itself, and the property page
-// (the player's property frame CoCreateInstance()s the page by CLSID).
 static HRESULT RegisterComServer(bool reg) {
     HRESULT a = RegisterOneClsid(CLSID_DlssNrFilter, kFilterName, reg);
     HRESULT b = RegisterOneClsid(CLSID_DlssNrPage, L"DLSS Neural Render Settings", reg);
     return FAILED(a) ? a : b;
 }
-
 STDAPI DllRegisterServer() {
     InitModuleDir(g_hModule);
-
-    // These two registrations are INDEPENDENT. Writing the COM server key lives
-    // under HKCR\CLSID and needs Administrator; the DirectShow filter entry is
-    // written through IFilterMapper2. Do not let a failure in one skip the
-    // other -- an early return there is why a re-register once silently left the
-    // old media types in the filter store.
     HRESULT hrCom = RegisterComServer(true);
-    if (FAILED(hrCom))
-        LogRaw("register: COM server failed 0x%08X (running elevated?)", (unsigned)hrCom);
-
     IFilterMapper2* pMapper = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER,
-                                  IID_IFilterMapper2, (void**)&pMapper);
-    if (FAILED(hr)) {
-        LogRaw("register: FilterMapper2 failed 0x%08X", (unsigned)hr);
-        return FAILED(hrCom) ? hrCom : hr;
-    }
-
-    // Advertise NV12 FIRST: that is what hardware/software decoders emit by
-    // default, so it is the type the graph builder should match on.
-    REGPINTYPES inTypes[3] = { { &MEDIATYPE_Video, &MEDIASUBTYPE_NV12 },
-                               { &MEDIATYPE_Video, &MEDIASUBTYPE_RGB24 },
-                               { &MEDIATYPE_Video, &MEDIASUBTYPE_RGB32 } };
-    REGPINTYPES outTypes[3] = { { &MEDIATYPE_Video, &MEDIASUBTYPE_NV12 },
-                                { &MEDIATYPE_Video, &MEDIASUBTYPE_RGB24 },
-                                { &MEDIATYPE_Video, &MEDIASUBTYPE_RGB32 } };
-    REGFILTERPINS2 pins[2];
-    ZeroMemory(pins, sizeof(pins));
-
-    // Pin 0 = INPUT. No direction flag means input; REG_PINFLAG_B_RENDERER is
-    // NOT set because this filter is a transform, not a renderer.
-    pins[0].dwFlags      = 0;
-    pins[0].cInstances   = 1;
-    pins[0].nMediaTypes  = 3;
-    pins[0].lpMediaType  = inTypes;
-    pins[0].nMediums     = 0;
-    pins[0].lpMedium     = nullptr;
-    pins[0].clsPinCategory = nullptr;
-
-    // Pin 1 = OUTPUT, and it MUST be flagged as such.
-    //
-    // REGFILTERPINS2 encodes pin direction in dwFlags: an output pin requires
-    // REG_PINFLAG_B_OUTPUT (0x8). Registering it without the flag makes the
-    // filter store describe the filter as having TWO INPUT pins and NO OUTPUT.
-    // A player that enumerates media types from the registry (PotPlayer does)
-    // then sees nowhere to send the frames: it connects our input, finds no
-    // usable output, and removes the filter from the graph. Its logs show
-    // exactly that -- our input connection succeeds and the output pin's
-    // Connect() is never called.
-    //
-    // DirectShow's own IGraphBuilder does NOT read these flags (it asks each pin
-    // its direction), which is why every hand-built test kept passing.
-    pins[1].dwFlags      = REG_PINFLAG_B_OUTPUT;
-    pins[1].cInstances   = 1;
-    pins[1].nMediaTypes  = 3;
-    pins[1].lpMediaType  = outTypes;
-    pins[1].nMediums     = 0;
-    pins[1].lpMedium     = nullptr;
-    pins[1].clsPinCategory = nullptr;
-
-    REGFILTER2 rf2;
-    ZeroMemory(&rf2, sizeof(rf2));
-    rf2.dwVersion = 2;
-    // MERIT_DO_NOT_USE: never auto-inserted by Intelligent Connect. The user
-    // adds it explicitly, otherwise it would hijack every graph on the box.
-    rf2.dwMerit   = MERIT_DO_NOT_USE;
-    rf2.cPins2    = 2;
-    rf2.rgPins2   = pins;
-
-    hr = pMapper->RegisterFilter(CLSID_DlssNrFilter, kFilterName, nullptr,
-                                 &CLSID_LegacyAmFilterCategory, nullptr, &rf2);
+    HRESULT hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER, IID_IFilterMapper2, (void**)&pMapper);
+    if (FAILED(hr)) return FAILED(hrCom) ? hrCom : hr;
+    dlssnr::RegDesc rd;
+    dlssnr::BuildFilterRegDesc(rd, &MEDIASUBTYPE_P010_G);
+    hr = pMapper->RegisterFilter(CLSID_DlssNrFilter, kFilterName, nullptr, &CLSID_LegacyAmFilterCategory, nullptr, &rd.rf2);
     pMapper->Release();
-
-    // Log what was actually registered: a wrong pin direction here is invisible
-    // to IGraphBuilder-based tests and only shows up in a real player.
-    LogRaw("register: pins = [0]%s (in)  [1]%s (out)",
-           (pins[0].dwFlags & REG_PINFLAG_B_OUTPUT) ? "OUT" : "IN",
-           (pins[1].dwFlags & REG_PINFLAG_B_OUTPUT) ? "OUT" : "IN");
-
-    if (FAILED(hr)) { LogRaw("register: RegisterFilter failed 0x%08X", (unsigned)hr); return hr; }
-
-    LogRaw("register: OK%s", FAILED(hrCom) ? " (filter entry only; COM key needs admin)" : "");
-    // Report the COM failure if it happened, so regsvr32 surfaces it -- but only
-    // after the filter entry was written, which is the part that makes the
-    // filter usable.
+    if (FAILED(hr)) return hr;
     return FAILED(hrCom) ? hrCom : S_OK;
 }
-
 STDAPI DllUnregisterServer() {
     InitModuleDir(g_hModule);
     IFilterMapper2* pMapper = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER,
-                                   IID_IFilterMapper2, (void**)&pMapper))) {
+    if (SUCCEEDED(CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER, IID_IFilterMapper2, (void**)&pMapper))) {
         pMapper->UnregisterFilter(&CLSID_LegacyAmFilterCategory, nullptr, CLSID_DlssNrFilter);
         pMapper->Release();
     }
     RegisterComServer(false);
-    LogRaw("unregister: OK");
     return S_OK;
 }
-
 // ---------------------------------------------------------------------------
+// Zero-Copy D3D11<->D3D12 C Bridge Exports (for MPC-VR integration)
+// ---------------------------------------------------------------------------
+static volatile LONG g_zcAttached = 0;
+static volatile LONG g_zcIs10Bit  = 0;
+extern "C" int __stdcall DlssNrZc_Attach(HANDLE hSharedFence) {
+    InitModuleDir(g_hModule);
+    OpenShared();
+    char log[MAX_PATH]; _snprintf_s(log, sizeof(log), _TRUNCATE, "%ls\\%ls", g_dir, kLogName);
+    Engine& eng = Engine::Instance();
+    eng.LockEngine();
+    const bool ok = dlssnr::OpenSharedFence(hSharedFence, g_dir, log);
+    eng.UnlockEngine();
+    if (!ok) return 0;
+    eng.NewSession();
+    eng.SeedOptionsOnce(ReadConfig());
+    if (InterlockedIncrement(&g_zcAttached) == 1) DlssNrTray::Instance().FilterAdded();
+    LogRaw("zc: bridge attached");
+    return 1;
+}
+extern "C" void __stdcall DlssNrZc_ReleaseTextures() {
+    Engine& eng = Engine::Instance();
+    eng.LockEngine();
+    dlssnr::CloseSharedTextures();
+    eng.UnlockEngine();
+}
+extern "C" void __stdcall DlssNrZc_Detach() {
+    Engine& eng = Engine::Instance();
+    eng.LockEngine();
+    dlssnr::CloseSharedResources();
+    eng.UnlockEngine();
+    if (InterlockedDecrement(&g_zcAttached) == 0) DlssNrTray::Instance().FilterRemoved();
+    LogRaw("zc: bridge detached");
+}
+extern "C" void __stdcall DlssNrZc_Configure(int w, int h, int is10Bit, int colorMatrix,
+                                             int fullRange, int transferFunc, float peakNits,
+                                             double frameIntervalMs) {
+    if (!dlssnr::IsValidVideoGeometry(w, h)) return;
+    g_zcIs10Bit = is10Bit ? 1 : 0;
+    Engine& eng = Engine::Instance();
+    eng.SetColorSpace(colorMatrix, fullRange != 0, transferFunc, peakNits, true);
+    eng.SetFrameIntervalMs(frameIntervalMs);
+    eng.RequestInit(w, h, is10Bit ? 1 : 0);
+    if (g_shared) {
+        g_shared->videoW = w; g_shared->videoH = h;
+        g_shared->inputBpp = is10Bit ? 2 : 1;
+        g_shared->pid = (long)GetCurrentProcessId();
+    }
+}
+extern "C" int __stdcall DlssNrZc_Process(HANDLE hInTex, HANDLE hOutTex, int inDxgiFmt, int outDxgiFmt,
+                                          int w, int h, uint64_t waitFenceVal, uint64_t signalFenceVal,
+                                          int reset) {
+    Engine& eng = Engine::Instance();
+    const int rc = eng.ProcessShared(hInTex, hOutTex, inDxgiFmt, outDxgiFmt, w, h, waitFenceVal, signalFenceVal, reset != 0);
+    if (g_shared) {
+        InterlockedIncrement(&g_shared->heartbeat);
+        InterlockedIncrement(&g_shared->framesSeen);
+        if (rc == 1) InterlockedIncrement(&g_shared->framesProcessed);
+        else         InterlockedIncrement(&g_shared->framesPassthrough);
+        g_shared->engineReady = eng.Ready() ? 1 : 0;
+        g_shared->engineGaveUp = eng.GaveUp() ? 1 : 0;
+        g_shared->engineW = eng.Width(); g_shared->engineH = eng.Height();
+        g_shared->videoW = w; g_shared->videoH = h;
+        g_shared->inputBpp = g_zcIs10Bit ? 2 : 1;
+        g_shared->enabled = eng.OptEnabled() ? 1 : 0;
+        g_shared->lastProcessMs = eng.LastProcessMs();
+        g_shared->layersRequested = eng.OptLayerCount(); g_shared->layersActive = dlssnr::ActiveLayers();
+        g_shared->modelRequested  = eng.OptModel();      g_shared->modelApplied = eng.AppliedModel();
+        g_shared->pid = (long)GetCurrentProcessId();
+        static unsigned int zTick = 0;
+        if (rc == 1 && ((++zTick & 15) == 1)) {
+            char buf[128]; _snprintf_s(buf, sizeof(buf), _TRUNCATE, "ACTIVE (ZeroCopy) %dx%d  %.1f ms/frame", w, h, eng.LastProcessMs());
+            SetStatus(kReasonNone, buf);
+        }
+    }
+    return rc;
+}
+extern "C" int __stdcall DlssNrZc_Status(int* outEnabled, int* outReady, int* outScalePct,
+                                         int* outParamRev, float* outGpuMs) {
+    Engine& eng = Engine::Instance();
+    const bool en = eng.OptEnabled(), rd = eng.Ready();
+    if (outEnabled)  *outEnabled  = en ? 1 : 0;
+    if (outReady)    *outReady    = rd ? 1 : 0;
+    if (outScalePct) *outScalePct = eng.AppliedScale();
+    if (outParamRev) *outParamRev = (int)eng.ParameterRevision();
+    if (outGpuMs)    *outGpuMs    = eng.LastProcessMs();
+    return (en && rd) ? 1 : 0;
+}
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
 #if defined(_M_X64) || defined(_M_IX86)
-        {   // SSSE3 (pshufb) is used by the vectorised NV12<->BGR24 path.
-            int f[4] = { 0, 0, 0, 0 };
-            __cpuid(f, 1);
-            g_convSSSE3 = (f[2] & (1 << 9)) != 0;
-        }
+        int f[4] = {}; __cpuid(f, 1); g_convSSSE3 = (f[2] & (1 << 9)) != 0;
 #endif
         InitModuleDir(hModule);
     } else if (reason == DLL_PROCESS_DETACH) {

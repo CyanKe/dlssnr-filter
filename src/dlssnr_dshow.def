@@ -9,7 +9,13 @@
 ; ===========================================================================
 LIBRARY dlssnr_dshow
 EXPORTS
-    DllGetClassObject   PRIVATE
-    DllCanUnloadNow     PRIVATE
-    DllRegisterServer   PRIVATE
-    DllUnregisterServer PRIVATE
+    DllGetClassObject      PRIVATE
+    DllCanUnloadNow        PRIVATE
+    DllRegisterServer      PRIVATE
+    DllUnregisterServer    PRIVATE
+    DlssNrZc_Attach
+    DlssNrZc_Detach
+    DlssNrZc_ReleaseTextures
+    DlssNrZc_Configure
+    DlssNrZc_Process
+    DlssNrZc_Status
