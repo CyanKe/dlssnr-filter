@@ -1,413 +1,154 @@
 # dlssnr-filter
 
-**把 NVIDIA 的神经渲染网络（DLSS "NR"）直接接进任意 DirectShow 播放器（PotPlayer / MPC-BE / MPC-HC），边看边调参数，RTX 5070 Ti 实测支持 4K 60fps 满帧直出。**
+**将 NVIDIA 神经渲染网络（DLSS "NR"）接入 DirectShow 播放器（PotPlayer / MPC-BE / MPC-HC），支持播放与暂停实时调参。**
 
-> **2026-12 最新架构与性能速览**（RTX 5070 Ti Laptop + `nvngx_dlssnr.dll 310.9.16.0` 默认 `CC-S` 网络）：
-> - **独立纯 D3D12 渲染器（方案 B，推荐，`app\DlssNrRenderer64.ax`）**：绕过 CPU 回读与 D3D11/EVR 桥接，**4K 100% P010 实测 `13.4 ~ 14.6 ms` GPU / `59.99 ~ 60.0 FPS` 满帧**（无上限吞吐残差 `< 0.02 ms`）。
-> - **单 Feature 动态 Subrect 热切换 + 边缘感知 `EditJoint`（σs=0.9）**：支持手动比例与 **显示器 / 窗口物理分辨率自适应上限**（任意 16px 对齐、500ms 防抖、高 DPI 物理像素换算）；切换分辨率仅需 **`0.7 ~ 1.1 ms`**（零 200ms 会话重建），同时消除降分辨率神经输出的 2px 棋盘格与噪点沸腾（`4K 100% 13.9 ms → 90% 12.6 ms → 2K 6.3 ms → 1080p 3.9 ms → 720p 2.2 ms`）。
-> - **~0.5 秒秒开直通 + 独立异步 NGX 热身**：冷启动 `~0.5 s` 即出 60fps 原画（同进程切视频/切分辨率 `~25 ms`），后台低优先级线程异步完成 NGX 初始化后无缝切入 DLSSNR；总开关关闭（`enabled=0`）时**完全跳过 NGX 加载**。
-> - **零额外每帧 CPU 拷贝 + 暂停态实时调参**：暂停拖动 V3 滑块直接复用显存 `yTex/uvTex` 重绘主画面并同步刷新独立对比窗口；支持 `NV12` / `P010`、BT.601/709/2020、HDR10/HLG、非方形像素 DAR（`IBasicVideo2`）与 `GetCurrentImage`。
-> - **传统滤镜与方案 A 依然保留**：`app\dlssnr_dshow.dll`（双缓冲异步流水线 Transform 滤镜）与 `tools\mpc_vr_overlay\`（方案 A：MPC-VR D3D11↔D3D12 零拷贝桥接，适合需要 PotPlayer 原生字幕/OSD 的场景）全部向后兼容。
+在 **RTX 5070 Ti Laptop + `nvngx_dlssnr.dll 310.9.16.0`（默认 `CC-S` 网络）** 下，采用独立纯 D3D12 渲染器（方案 B，`app\DlssNrRenderer64.ax`）可实现 **4K 60fps 100% 满帧直出（`13.4 ~ 14.6 ms` GPU / `59.99 ~ 60.0 FPS`）**。
 
-- 🚀 **纯 D3D12 直出零回读（推荐）** —— `NV12/P010 上传 → 计算着色器 → NGX DLSSNR → EditJoint/直拷 → IDXGISwapChain3::Present`，告别传统 Transform 滤镜的 25 MB 回读与下游拷贝
-- 🎚️ **实时调参（播放 & 暂停双即时）** —— 共享内存通道，播放中和暂停时拖动 V3 面板滑块均立即刷新画面与对比窗口，无需重启播放器
-- 📐 **动态 Subrect 与窗口/显示器自适应** —— 单一 4K NGX Feature 动态热调 `ColorSubrect/OutputSubrect`（`~1 ms` 零黑屏），小窗或 1080p 屏自动按物理像素上限降算力，配合 5×5 边缘感知 `EditJoint` 保细节、去棋盘格
-- ⚡ **秒开直通 & 解耦热身** —— 新开视频 ~0.5 秒出 60fps 原画，后台独立线程热身 NGX 后零顿挫切入；关开关时不加载 NGX
-- 🧬 **多层串联** —— 最多 **8 层 DLSSNR 依次串联**，每层参数独立且拥有**独立 NGX 特征与时域历史**（避免共享特征导致的平坦区帧频脉动，实测等级不稳定度 0.091 → 0.223）
-- 🔍 **状态可见 & 独立对比窗** —— V3 面板实时显示推理耗时、吞吐 FPS、实际 Subrect 分辨率、30 秒曲线、模型与色彩管线；独立分屏对比窗口支持节流推帧与持久化读回缓冲
-- 🧯 **绝不破坏播放** —— 引擎缺失 / 初始化失败 / 关闭开关一律原画直通；非方形像素（Anamorphic）自动按 `VIDEOINFOHEADER2` DAR 居中呈现
-- 📦 **自包含** —— 引擎、V3 面板与托盘均内置在 DLL 内；运行期只依赖用户自备的 `nvngx_dlssnr.dll` 与 `nvngxruntime.dll`
+### 核心特性
+
+- **纯 D3D12 直出零回读（方案 B）**：`NV12/P010 上传 → 计算着色器 → NGX DLSSNR → EditJoint/直拷 → IDXGISwapChain3::Present`，跳过 GPU→CPU 回读与 D3D11/EVR 桥接，无上限吞吐残差 `< 0.02 ms`。
+- **单 Feature 动态 Subrect 热切换 + `EditJoint`（σs=0.9）**：支持手动比例与**显示器 / 窗口物理分辨率自适应上限**（任意 16px 对齐、高 DPI 物理像素换算、500ms 拖拽防抖）；分辨率热切换耗时 **`0.7 ~ 1.1 ms`**（零会话重建），5×5 边缘感知 `EditJoint` 消除 2px 神经棋盘格与噪点沸腾。
+- **~0.5 秒秒开直通 + 解耦异步热身**：冷启动 `~0.5 s` 即出 60fps 原画（同进程切视频/切分辨率 `~25 ms`），后台低优先级线程异步初始化 NGX 后零顿挫切入；总开关关闭（`enabled=0`）时**完全跳过 NGX 加载**。
+- **零额外每帧 CPU 拷贝 + 播放/暂停即时调参**：暂停拖动 V3 面板滑块直接复用显存 `yTex/uvTex` 重绘主画面并联动独立分屏对比窗；支持 `NV12` / `P010`、BT.601/709/2020、HDR10/HLG、非方形像素 DAR（`IBasicVideo2`）与 `IBasicVideo::GetCurrentImage`。
+- **多层串联**：最多 8 层串联，每层拥有独立参数与独立 NGX Feature（独立时域历史，避免平坦区帧频脉动）。
 
 ---
 
-## 宣传片与使用教程
+## 所需文件
 
-宣传片（3 分 49 秒 · 1920×1080 · 30 fps）**不在本仓库里**：成片 35 MB，生成管线里还带
-TTS 的密钥文件，所以两者只留在本地（`.gitignore` 里的 `docs/promo/` 与 `/promo/`）。
-下面是它的内容对照，方便你看本地那份时对章节。
-
-内容顺序：0:00 这是什么 → 0:15 **看效果**（真实素材 + 真实引擎输出的分屏对比与实测数字）→
-0:38 **面板操作指南**（怎么打开、三页各是什么，逐项讲层数、风格、强度、局部色调、局部结构、
-皮肤结构、处理分辨率、外推、两种重置，再讲对比页与状态页）→ 2:21 **安装说明**
-（准备文件 → 注册 → 挂进播放器 → 检查，MPC-BE / PotPlayer 的具体菜单路径）→
-3:30 四步排查清单与授权说明。
-
-全片由脚本生成，没有使用任何第三方素材（画面 Pillow 逐帧绘制、旁白小米 MiMo TTS 合成、
-音乐 numpy 合成）。
-
-片中的**效果画面对比是引擎的真实输出**，不是合成图：素材经 `tools\frame_dump.exe` 逐帧送入
-`ProcessNv12`（带时域历史）再导出，多组参数各跑一遍。这条工具链**在仓库里**，可以用它自己复现。
-
-
----
-
-## 需要什么
-
-```
+```text
 app\dlssnr_dshow.dll          ← 本仓库编译产物（GPU 引擎 + V3 面板 + 托盘 + 传统 Transform 滤镜）
 app\DlssNrRenderer64.ax       ← 本仓库编译产物（方案 B 独立纯 D3D12 视频渲染器，4K60 推荐）
-app\dlssnr_dshow.ini.template ← 配置模板（可复制成 dlssnr_dshow.ini 手动改）
-app\nvngx_dlssnr.dll          ← ★ 需要自行准备（推荐 310.9.16.0+ 以启用 CC-S 快速网络）
-app\nvngxruntime.dll          ← ★ 随它一起取得
+app\dlssnr_dshow.ini.template ← 配置模板（面板运行时写回 app\dlssnr_dshow.ini，不进仓库）
+app\nvngx_dlssnr.dll          ← ★ 需自行准备（推荐 310.9.16.0+ 以启用 CC-S 快速网络）
+app\nvngxruntime.dll          ← ★ 随上者一起取得
 ```
 
-`nvngx_dlssnr.dll` 是 NVIDIA 的 DLSS「NR」网络，**没有官方公开下载渠道**，本项目开发所用是社区构建版。
-**本仓库不含、也不得再分发任何 NVIDIA 二进制** —— 详见 [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)。
-
-**引擎已内置**，不需要外部宿主，也不需要 [dlssnr-toolkit](https://github.com/CyanKe/dlssnr-toolkit)
-（那个仓库现在只服务于它自己的 Python 应用）。缺少上面那两个 DLL 时滤镜照常工作（逐帧直通），日志会说明原因。
+> **本仓库不含、也不得再分发任何 NVIDIA 二进制**，详见 [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)。缺失上述两个 DLL 时滤镜自动降级为原画直通。
 
 ---
 
-## 安装与三种接入路线
+## 编译、注册与接入
 
-本仓库同时提供三种 DirectShow 接入方式，按需选择一种即可：
+### 1. 编译
 
-| 路线 | 组件 | 4K60 满帧能力（RTX 5070 Ti + 310.9.16 `CC-S`） | 字幕 / OSD | 推荐场景 |
-| --- | --- | --- | --- | --- |
-| **方案 B：独立 D3D12 渲染器（推荐）** | `app\DlssNrRenderer64.ax` | **4K 100% 满帧 60.0 FPS**（`gpu_hw 13.4–14.6 ms`） | PotPlayer 外部滤镜下不支持原生字幕/OSD（见下） | 极致性能、纯 4K60 观影、窗口自适应 |
-| **方案 A：MPC-VR 零拷贝桥接** | `tools\mpc_vr_overlay\` → `MpcVideoRenderer64.ax` | 90% 稳 60 FPS；100% 约 53–56 FPS（受 D3D11/同步链残差约 4 ms 限制） | **支持** PotPlayer 原生字幕/OSD | 需要字幕/OSD 且兼顾高性能 |
-| **传统 Transform 滤镜** | `app\dlssnr_dshow.dll` | 75% 稳 60 FPS；100% 约 40–50 FPS（含 GPU→CPU 回读） | **支持**（挂在 EVR / MPC-VR 前） | 兼容任意老播放器或简单挂载 |
+需要 Visual Studio 2022（C++ 工作负载）与编译期 **NVIDIA NGX SDK**（不进仓库，运行时不加载）：
 
-**1. 编译** —— 需要 Visual Studio 2022（C++ 工作负载）＋ **NVIDIA NGX SDK**：
-
-```
+```text
 deps\sdk_include\   nvsdk_ngx.h 等头文件
 deps\sdk_lib\       nvsdk_ngx_s.lib
 ```
 
-`deps/` 不进仓库（NVIDIA 的东西不可再分发）。这是**编译期**依赖 —— 编出来的 DLL/AX 运行时不加载 SDK 的任何文件。
-
-```
-tools\build.bat                 →  app\dlssnr_dshow.dll
-tools\build_renderer_d3d12.bat  →  app\DlssNrRenderer64.ax
+```bat
+tools\build.bat                 :: 生成 app\dlssnr_dshow.dll
+tools\build_renderer_d3d12.bat  :: 生成 app\DlssNrRenderer64.ax
 ```
 
-**2. 放运行库** —— 把 `nvngx_dlssnr.dll` 和 `nvngxruntime.dll` 放进 `app\`（与 `dlssnr_dshow.dll` 同级）。
+将 `nvngx_dlssnr.dll` 与 `nvngxruntime.dll` 放入 `app\` 目录。
 
-**3. 注册（需管理员）**：
-- 方案 B 渲染器：`tools\register_renderer_d3d12.bat`（反注册 `tools\unregister_renderer_d3d12.bat`）
-- 传统 Transform 滤镜：`tools\register_filter.bat`（反注册加 `/u`）
+### 2. 注册（管理员权限）
 
-**4. 挂进播放器**：
-- **方案 B（推荐）**：PotPlayer `滤镜控制 → 全局滤镜优先权 → 添加外部滤镜`，选 `app\DlssNrRenderer64.ax`（`DLSSNR D3D12 Video Renderer`），设为**强制使用**。
-  - 兼容任意能输出系统内存 **`NV12`（8-bit）** 或 **`P010`（10-bit）** 的解码器（LAV D3D11/DXVA2 Copy-Back、核显硬解 Copy-Back、软解均可；若强锁纯 Native 硬解无法输出内存帧则会绕过）。
-  - 建议关闭 PotPlayer 内置图像处理滤镜以避免额外格式转换；双显卡笔记本建议 LAV 选**核显 Copy-Back**（如 Radeon 610M）解码，把独显算力完整留给 DLSSNR。
-  - **已知限制**：在 PotPlayer“全局滤镜优先权”外部滤镜模式下，PotPlayer 不会调用公开字幕接口（`ISubRender`），只查询未公开私有 IID，因此方案 B 目前**不显示 PotPlayer 原生字幕和 Tab OSD**（详见 [`docs/phase2-closure.md`](docs/phase2-closure.md)）。
-- **传统 Transform 滤镜**：MPC-BE `选项 → 扩展滤镜` 选 `app\dlssnr_dshow.dll` 设为**首选**；或 PotPlayer `全局滤镜优先权` 设为**强制使用**。
+```bat
+tools\register_renderer_d3d12.bat    :: 注册方案 B 独立 D3D12 渲染器（反注册：unregister_renderer_d3d12.bat）
+tools\register_filter.bat            :: 注册传统 Transform 滤镜（反注册加 /u）
+```
 
-> 滤镜均注册为 `MERIT_DO_NOT_USE`，**不会被任何播放器自动插入** —— 这是故意的，否则它会劫持机器上所有 DirectShow 图。
+> 所有滤镜均注册为 `MERIT_DO_NOT_USE`，不会被播放器自动插入，避免影响系统其他 DirectShow 链路。
+
+### 3. 三种接入路线
+
+| 路线 | 组件 | 4K60 实测能力（RTX 5070 Ti + 310.9.16 `CC-S`） | 字幕 / OSD | 适用场景 |
+| --- | --- | --- | --- | --- |
+| **方案 B：独立 D3D12 渲染器（推荐）** | `app\DlssNrRenderer64.ax` | **4K 100% 满帧 60.0 FPS**（`gpu_hw 13.4–14.6 ms`） | PotPlayer 外部滤镜下不支持原生字幕/OSD | 极致性能、纯 4K60、窗口自适应 |
+| **方案 A：MPC-VR 零拷贝桥接** | `tools\mpc_vr_overlay\` → `MpcVideoRenderer64.ax` | 90% 稳 60 FPS；100% 约 53–56 FPS（D3D11/同步链残差 ~4.1 ms） | **支持** PotPlayer 原生字幕/OSD | 需要字幕/OSD 且兼顾性能 |
+| **传统 Transform 滤镜** | `app\dlssnr_dshow.dll` | 75% 稳 60 FPS；100% 约 40–50 FPS（含 GPU→CPU 回读） | **支持**（挂在 EVR / MPC-VR 前） | 兼容老播放器或简单挂载 |
+
+**PotPlayer 接入方案 B（推荐）**：
+1. `选项 → 滤镜控制 → 全局滤镜优先权 → 添加外部滤镜`，选择 `app\DlssNrRenderer64.ax`（`DLSSNR D3D12 Video Renderer`），设为**强制使用**。
+2. 解码器无品牌绑定，任何可输出系统内存 **`NV12`（8-bit）** 或 **`P010`（10-bit）** 的解码器均可生效（如 LAV D3D11/DXVA2 Copy-Back、软解等；若强锁纯 Native 硬解无法输出内存帧则会绕过）。双显卡笔记本推荐 LAV 选用**核显 Copy-Back** 解码，把独显算力留给 DLSSNR，并关闭 PotPlayer 内置图像处理滤镜。
+3. **已知限制**：在 PotPlayer 外部滤镜优先权模式下，PotPlayer 不调用公开字幕接口（`ISubRender`），只查询未公开私有 IID，因此方案 B 不显示 PotPlayer 原生字幕与 Tab OSD（详见 [`docs/phase2-closure.md`](docs/phase2-closure.md)）。
 
 ---
 
-## 使用
+## 控制面板与关键参数
 
-界面是**通知区域（托盘）里的一个小图标**，实现在滤镜 DLL 内部 —— 不需要 Python，也不多开进程。
-播放时图标自动出现，停止播放自动消失。
+播放时系统托盘自动出现图标（无需 Python / 额外进程）：双击打开 V3 控制面板，右键可快速开关、切模型/层数、查看日志；面板内可打开独立的分屏对比窗口（节流推帧 + 持久化读回缓冲，关闭时零开销）。
 
-| 操作 | 效果 |
-| --- | --- |
-| **右键图标** | 启用 / **层数（1-8）** / **编辑层** / 风格 / **模型** / 强度 / 局部色调 / 局部结构 / 皮肤结构 / 自动遮罩 / 丢帧保同步 / 打开控制面板 / 打开日志 / 关于 / 隐藏图标 |
-| **双击图标** | 打开控制面板（深色紧凑界面，带滑块，可连续调参，实时生效） |
-| **播放器内** | 滤镜 → DLSSNR → 属性，打开同一个控制面板 |
+配置文件 `app\dlssnr_dshow.ini`（模板见 `app\dlssnr_dshow.ini.template`）：
 
-控制面板有**两个页签**：`参数` / `状态`，右边一个 `对比 ▸` 按钮（它**开一个独立窗口**，不是一个页），
-右上角切换 `中文` / `English`。
-
-配色只用两支色相：**青蓝只表示「这个控件是开的」**（选中段、勾选、开关、曲线），**红只表示错误**，
-其余全是冷灰阶 —— `#141619` 窗口底 / `#1D2025` 组件底 / `#30353C` 分隔线与描边 /
-`#62B5D4` 交互强调 / `#DF6262` 异常。滑杆不画填充，位置就是值，这样强调色才能留给「开/关」。
-
-参数页按**作用域**分成五块，从上到下 —— 排序的依据是 ini 里这些键本来就分好的组，不是加了功能的先后：
-
-- **总开关** —— `启用 DLSSNR` 用**开关**样式单独占一行。它下面那条**页脚**在两个页签上都在：
-  `已启用 / 已关闭·画面直通 / 引擎加载中 / 引擎失败·已直通` 加上 `模型 · 层数 · 处理分辨率 · ms/帧`。
-  这条是"到底在不在工作"的常驻答案 —— 以前引擎出错只在状态页看得到，而你可能整场都停在参数页。
-- **层** —— `层数 [-] N [+]` 和**当前层选择条** `1 2 … N`，中间一条竖线把"跑几个"和"在改第几个"分开；
-  下面一行是 `外推`。这一块决定整条链的形状，所以 `外推` 挨着 `层数`（它俩是同一个问题的两种问法）。
-- **当前层画质 · 第 N 层** —— `风格`、四个滑块、`自动遮罩`。**标题里带层号**，所以"我在改第几层"就在控件旁边；
-  右上角的 `恢复本层` 把这一整块退回文档默认值，**只影响当前层**。自动遮罩在这里是因为它是
-  `layer<N>_automask` —— 一个逐层的键，以前却和全局开关挤在同一个复选行里，害得顶部那段说明
-  还得专门解释一遍"它其实不是全局的"。
-- **性能** —— `丢帧保同步` 和 `降分辨率处理` 并排一行（它们是同一个决定），`处理分辨率` 和 `上采样`
-  **缩进**在下面表示父子关系，并跟着开关一起变灰（变灰现在是真的看得出变灰）。引擎跟不上时只需要看这一块。
-- **引擎** —— `模型` 和 `光流`：都是"选哪个实现"，都可能不可用、都可能在运行时回退。
-- 底部：`重置为默认`（**整机**回文档默认值，包括把**层数回到 1**，并保留第 2..8 层已经存在 ini 里的参数）
-  / `重新检测` / `打开日志`。
-  每行末尾的 `重置` 现在是**无边框的灰字**，只有指针落在它上面时才提亮 —— 一列六个带框按钮曾是这一页
-  最吵的东西，而它们只在你想用的那一刻才有意义。
-  `启动时显示控制面板` 只在托盘菜单里（面板里不再重复一份）。
-
-- **光流一行**（在「引擎」块里）—— 抗闪烁用的**运动矢量从哪来**：`关闭`（MV 恒为 0，默认）/ `HLSL`（内置金字塔光流）/
-  `NVOF`（显卡上的硬件光流引擎）。逐帧生效，**不重建会话**、不闪一段直通；`NVOF` 在本机不可用时
-  面板会说明并保持原选择，引擎自己在运行时被拒绝会退回 `HLSL` 并写一行日志
-- **模型一行**（在「引擎」块里）—— 选 `nvngx_dlssnr.dll` **里面的哪个网络**跑（见下面「模型」一节）。
-  `自动` / `HT` / `CC-S` 三个固定段 + 一个 `预设 N` 段；加载的 DLL 没带某个网络时那一段**变灰**，
-  状态页会写清这个 DLL 到底带了什么
-- **状态页** —— 状态胶囊 + 四张**指标卡**（推理耗时 / 处理帧率 / 丢帧 / 处理滞后，等宽数字）
-  + **最近 30 秒的推理耗时条**（每 500 ms 一格；尖峰比平均数更能回答"要不要降分辨率"）
-  + 帧统计（接收 / 处理 / 直通 / 丢帧）+ **视频管线**（输入 → 推理配置 → 输出模式，三格带箭头）
-  + 配置事实（配置模型 / 引擎实际模型，回退时带 `(!)` / 层数 配置·已建 / 引擎状态 / DLL 版本 / PID）
-- **对比窗口** —— `对比 ▸` 打开一个**独立窗口**：同一帧左＝原始、右＝处理后的样子，中间一条**可拖动的分隔线**
-  （同 NVIDIA ICAT 的分屏思路）。它**不属于面板**：没有 owner，关掉属性页或面板都不影响它，
-  开着的时候面板里的滑块照常**实时重算**同一帧。
-  窗口不可见时滤镜不复制任何一帧（零开销）。
-
-![控制面板布局](docs/ui-panel.svg)
-
-![对比窗口](docs/ui-compare.svg)
-
-面板是**单实例**的（关掉只是隐藏，从托盘能找回同一个窗口）、**暂停不会让它消失**、参数**实时生效**并写回本机
-`dlssnr_dshow.ini`、界面**随 DPI 缩放**。跳转和拖进度条也不会卡住播放器。
-为什么"暂停对比"要另开一个窗口而不是让播放器画面动 —— 见 [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md)。
-
-### 参数
-
-配置文件两个：`app\dlssnr_dshow.ini.template`（**模板**，随仓库分发，永远保持文档默认值）和
-`app\dlssnr_dshow.ini`（**运行时配置**，面板写回这里，**不进仓库**；不存在时用内置默认值）。
-
-| 键 | 说明 |
-| --- | --- |
-| `enabled` | 总开关。0 = 真正的直通（逐字节等于输入） |
-| `layers` | **串几层 DLSSNR**，1–8，默认 1（= 只有一层时的老行为）。每层都是一整趟神经推理，成本近似线性 |
-| `style` | 风格 0-3 |
-| `intensity` | 强度 0-100（%），默认 100 = 1.0 |
-| `localtone` / `localstruct` | 局部色调 / 局部结构 0-200（%），默认 100 = 1.0 |
-| `skinstructure` | 皮肤结构 0-200（%），默认 0 = 关。**要配合 `automask=1` 才有作用** |
-| `automask` | 自动遮罩 0/1，默认 0 |
-| `dropframes` | 引擎跟不上时**丢帧保同步**，默认 1。0 = 每帧都处理并交付（画面会越来越落后于声音） |
-| `maxlagms` | 丢帧策略容忍的额外滞后上限（ms）。0 = 自动（一次引擎耗时 + 一个帧间隔）；调大 = 少丢几帧、多留一点滞后 |
-| `procenable` | **降分辨率处理**开关，默认 0（关）。1 = 神经部分跑在更小的 Subrect 上再做边缘感知合成 |
-| `procscale` | 手动处理分辨率比例（%）25–100，默认 50。开关关着时也记住这个值；在方案 B 中走单 Feature 动态 Subrect，切换耗时 ~1 ms 无需重建会话 |
-| `rescap` | **分辨率上限模式**（方案 B 动态 Subrect）：`0`（默认）= 视频原始分辨率；`1` = 当前显示器物理分辨率上限；`2` = 播放器窗口物理尺寸上限（自动换算 Windows 高 DPI、500ms 拖拽防抖、最小化冻结、任意 16px 对齐、720p 下限、绝不高于源分辨率） |
-| `rescapmul` | 分辨率上限与手动 `procscale` 的组合方式：`1`（默认）= 叠乘；`0` = 保持原始手动 `procscale` 优先 |
-| `procups` | 降分辨率之后**放大什么**：`2`（默认）= Log2 改变量 + 5×5 边缘感知联合双边 `EditJoint`（σs=0.9, σr=0.5，消除 2px 神经棋盘格与噪点沸腾）；`1` = 改变量 + 双线性；`0` = 经典双线性放大网络输出 |
-| `hdrprotect` | HDR 高光保护强度（%）0–100，默认 90。用于 HDR10/HLG 比例重建保护高亮不过曝 |
-| `extrap` | **外推**倍率（%），100–400，默认 100 = 关。**不是层数**：跑一遍网络后，拿已有的修正按 `out = proc + (k−1)·(proc − in)` 放大，代价约 **0.4 ms/帧**（每多一层是 8.4 ms）。等效 2/3/4 层对应 k = **1.80 / 2.40 / 2.85**（几何级数，不是 N）。实测复现第 2 层变化的 87%（Y）/ 79%（UV）；k 取 N 会系统性过冲 |
-| `model` | **用 DLL 里的哪个网络**：0（默认）= DLL 自己的默认，1 = `WEIGHTS_HT`，2 = `WEIGHTS_CC_SMALL_FP8`，3–8 = 原始预设号。见下面「模型」 |
-| `flow` | **抗闪烁运动矢量的来源**：`0`（默认）= 关闭，MV 恒 0；`1` = 内置 HLSL 金字塔光流（零依赖，纯 GPU 计算）；`2` = 硬件 NVOF（`nvofapi64.dll` 的 OFA，4×4 网格逐像素）。`2` 在本机不可用时引擎自动退回 `1`，并在日志里写明原因。三个取值都**不需要重建会话** |
-| `autoshow` | 开始播放时是否自动打开控制面板 |
-
-上面这组参数描述的是**第 1 层**。第 N 层（N = 2..8）用同样的名字加 `layer<N>_` 前缀，例如
-`layer2_style=1`、`layer3_localtone=120`。哪一层的键没写，那一层就用表里的默认值；
-而在面板里把层数从 1 加到 2 时，新层复制的是**第 1 层当前的设置**（不是默认值），
-所以"再加一层"的默认结果是"同样的处理再来一遍"，接着往下调就行。
-
-四个强度都是**引擎自己单位**的百分比（`100% = 1.0`）。滑块范围按参数分别定，依据是实测：
-`intensity` 在 1.0 以上是**死区**（1.0 与 2.0 逐字节相同），所以只给 0-100%；
-`localtone` / `localstruct` 到 2.0 都还有效，给到 200%。实测数据见
-[`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md)。
-
-### 模型
-
-`nvngx_dlssnr.dll` 里可以**不止一个网络**，跑哪个由一个创建期参数决定：
-
-| DLL 版本 | 里面带的网络 | `model=0`（默认）跑哪个 |
+| 键 | 范围 / 默认 | 说明 |
 | --- | --- | --- |
-| 310.8.0（2026-08 首发） | `WEIGHTS_HT` | 只有它 |
-| 310.9.16（2026-10-16「快 2 倍」那版） | `WEIGHTS_HT` + `WEIGHTS_CC_SMALL_FP8` | **新的那个** |
-
-310.9.16 把两个网络放在同一个 DLL 里、旧权重逐字节没变，所以**不换 DLL 就能 A/B**：
-面板里的 `HT` = 旧的（更重、对画面的改动更明显），`CC-S` = 新的（31 blocks / 76 layers，
-参数少约 22%，网络耗时约少 40%，改动更保守）。`自动` = **DLL 自己的默认**，所以装了 310.9.16
-现在跑的就是新网络 —— 这也是为什么没有 `model` 键的老 ini 不需要改。
-
-`预设 N` 那一段是给**这个构建还没起名字的新网络**用的：点一次号 +1（3..8 循环），
-换了新 DLL 也能先用上。加载的 DLL 没带的段会**变灰**（不是隐藏），状态页写清 DLL 版本
-和它实际带的网络名 —— 面板是按 **DLL 里真实存在的 `WEIGHTS_*` 资源**判断的，不是按版本号，
-所以以后的新 DLL 不需要改代码也能被正确描述。
-
-切换模型会**重建 NGX 会话**（预设是创建期参数），和改「降分辨率处理」一样有一瞬间直通。
-选了一个这个 DLL 没有的预设**不会丢画面**：引擎退回默认，日志和状态页都会写明。
-
-实测（`tools\engine_selftest.cpp`）：在 310.9.16 上，`preset 1` 与默认输出 mean|d| **2.624**、
-44.73% 像素差 >2 级，`preset 2` 与默认**逐字节相同** —— 前者证明开关真的换了网络，
-后者证明「0 = 默认 = 新网络」这条映射成立；在 310.8.0 上三个预设输出完全相同，
-且请求 2 会得到 `applied 0 (the DLL refused it)`。做法与数字见
-[`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md) 第 10 节。
-
-### 外推
-
-`extrap` —— **不是层数**。跑完一遍（或一整条链）之后，滤镜不再推理一次，而是拿它已有的修正做算术：
-
-```
-out = proc + (k − 1) · (proc − in)
-```
-
-`in` 是上传时的原帧，`proc` 是链的输出。代价约 **0.4 ms/帧**（一次 8.3 MB 拷贝，
-加上两个转换 shader 里多读一张纹理），而**每多一层是 8.4 ms** —— 差约 20 倍。
-
-它**不等价于叠层**；面板上叫"外推"、控件是**倍率**而不是层数，就是为了不冒充。
-实测（1080p 真实片源，`tools\extrap_layers.py`）：
-
-| 目标 | 应当取的 k | 复现该层的变化（Y） | 备注 |
-| --- | --- | --- | --- |
-| 2 层 | **1.80** | 87% | 可用 |
-| 3 层 | **2.40** | 82% | 开始偏 |
-| 4 层 | **2.85** | 79% | 视觉上明显不对 |
-
-三个关键事实：
-
-- **每层的修正几乎共线，但幅度衰减。** 相邻层修正与第 1 层修正的余弦是
-  0.988 / 0.966 / 0.926，幅度只有第 1 层的 0.771 / 0.591 / 0.461。
-  所以 k 必须取**几何级数**（1.80 / 2.40 / 2.85）而**不是 N**：k = N 会系统性过冲 ——
-  k = 4 时 83% 的像素与真 4 层差超过 2 级，最大差 109 级。
-- **最优 k 随内容变化。** 15 秒片段上 k = 1.80 的输出幅度与真 2 层完全一致（7.46 / 7.46），
-  整段 44 秒上同一个 k 欠了 11%（2.38 / 2.68）。所以这里给的是**滑块**，不是"等效 2 层"预设 ——
-  没有任何一个固定值能在所有片源上成立。
-- **色度比亮度难。** 同一 k 下 Y 复现 87%、UV 只有 79%。在引擎的 RGB 浮点里做
-  比在 8-bit YUV 里做明显好（UV 误差 0.558 vs 0.724）：色度量化误差不会被放大两次。
-
-`100` = 关，且**关掉时与没有这个功能之前逐字节相同**（sha256 实测一致）——
-`extrapPct == 100` 时引擎连原图纹理都不拷贝，两个转换 shader 也不进那个分支。
-
-完整数据、以及那次**失败**的测量（真实片源找不到"平坦区"，区域标准差测法失效，
-改用 `proc − in` 的差分测法）见 [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md) 第 11 节。
+| `enabled` | `0/1`（默认 `1`） | 总开关；`0` 时原画直通且不加载 NGX |
+| `layers` | `1–8`（默认 `1`） | 串联层数；第 2..8 层参数带 `layer<N>_` 前缀 |
+| `style` / `intensity` | `0–3` / `0–100` | 风格与强度（`>100%` 为网络死区） |
+| `localtone` / `localstruct` | `0–200`（默认 `100`） | 局部色调 / 局部结构 |
+| `skinstructure` / `automask` | `0–200` / `0–1` | 皮肤结构（需 `automask=1` 生效）与自动遮罩 |
+| `procenable` / `procscale` | `0/1` / `25–100` | 手动降分辨率开关与比例（方案 B 走动态 Subrect，~1 ms 热切换） |
+| `rescap` / `rescapmul` | `0–2` / `0–1` | 方案 B 分辨率上限：`0`=视频原分辨率、`1`=显示器物理上限、`2`=窗口物理上限（500ms 防抖、高 DPI 换算、720p 下限）；`rescapmul=1` 与 `procscale` 叠乘 |
+| `procups` | `0–2`（默认 `2`） | `2`=Log2 改变量 + 5×5 `EditJoint`（σs=0.9, σr=0.5，去 2px 棋盘格）；`1`=改变量双线性；`0`=经典放大 |
+| `extrap` | `100–400`（默认 `100`） | 算术外推倍率（约 `0.4 ms`，近似 2/3/4 层对应 `180/240/285`，不等价于真实叠层） |
+| `model` | `0–8`（默认 `0`） | `0`=DLL 默认（310.9.16 为 `CC-S`）、`1`=`WEIGHTS_HT`、`2`=`WEIGHTS_CC_SMALL_FP8`、`3–8`=原始预设号 |
+| `flow` | `0–2`（默认 `0`） | 抗闪烁光流：`0`=关、`1`=HLSL 金字塔、`2`=硬件 NVOF（直出路径回退 HLSL） |
+| `hdrprotect` | `0–100`（默认 `90`） | HDR10/HLG 比例重建高光保护 |
+| `dropframes` / `maxlagms` | `0/1` / `ms` | 传统 Transform 滤镜超时丢帧保同步策略 |
 
 ---
 
-## 性能
+## 实测性能数据
 
-> **先看硬件与版本口径**：以下最新实测均在 **RTX 5070 Ti Laptop GPU**、驱动 616.56、`nvngx_dlssnr.dll 310.9.16.0`（默认 `CC-S` / `WEIGHTS_CC_SMALL_FP8` 网络）下测得。
-> 旧版 README 里的 **4K 34.7 ms / 29 fps** 是早期 **`310.8.0`（`WEIGHTS_HT` 重网络）+ 单线程串行 Transform 滤镜** 的历史数据，现已大幅超越。
+测试平台：**RTX 5070 Ti Laptop GPU**、驱动 616.56、`nvngx_dlssnr.dll 310.9.16.0`（默认 `CC-S` 网络）。
+*(注：早期文档中的 4K `34.7 ms / 29 fps` 是旧 `310.8.0 WEIGHTS_HT` 重网络 + 旧单线程串行 Transform 滤镜的历史基线。)*
 
-### 1. 最新实测：方案 B 独立纯 D3D12 渲染器（`DlssNrRenderer64.ax` + `310.9.16 CC-S`）
+### 1. 方案 B 独立纯 D3D12 渲染器（`DlssNrRenderer64.ax` + `310.9.16 CC-S`）
 
-| 场景 / 档位 | 网络 Subrect | GPU 实测耗时（`gpu_hw`） | 稳态周期 / 帧率 | 说明 |
+| 场景 / 档位 | 网络 Subrect | GPU 耗时（`gpu_hw`） | 稳态周期 / 帧率 | 说明 |
 | --- | --- | ---: | ---: | --- |
-| **4K60 全屏门禁（P010 100%，3 分钟）** | `3840×2160` | **`13.46 ms`**（NGX `13.11 ms`） | **`16.67 ms / 59.998 FPS`** | 10,800 帧稳态，无上限残差 **`0.016 ms`**（NV12 `0.014 ms`） |
-| **4K60 实时流回归（P010 100%）** | `3840×2160` | **`14.53 ms`**（NGX `14.11 ms`） | **`16.35 ~ 16.67 ms / 60.0 FPS`** | 移除每帧 25 MB 拷贝后 `sched_ms = 0.04 ms`，`late_drops = 0` |
-| **4K60 + 90% 动态 Subrect + `EditJoint`** | `3456×1952` | **`12.58 ms`**（NGX `11.48 ms`） | **`16.67 ms / 60.0 FPS`** | `EditJoint` (σs=0.9) + 输出仅 `0.72 ms`，消除 2px 棋盘格 |
-| **4K → 2K 动态 Subrect** | `2560×1440` | **`6.26 ms`** | **60.0 FPS 满帧** | 窗口自适应模式典型负载 |
-| **4K → 1080p 动态 Subrect + `EditJoint`** | `1920×1080` | **`3.88 ~ 4.20 ms`** | **60.0 FPS 满帧** | 噪点沸腾/时间稳定性追平 4K→1080 超采基线，开销降 ~3.5× |
-| **4K → 720p 下限 Subrect** | `1280×720` | **`2.21 ms`** | **60.0 FPS 满帧** | 窗口最小上限 |
-| **原画直通（热身期 / `enabled=0`）** | `3840×2160` | **`0.32 ms`** | **60.0 FPS 满帧** | 冷启动 **`0.52 ~ 0.72 s`** 即出首帧；同进程切视频 **`~25 ms`** |
-| **动态 Subrect 热切换延迟** | 任意 16px 对齐 | **`0.69 ~ 1.10 ms`** | **零掉帧** | 对比旧版重建 NGX Feature（`172 ~ 196 ms`）提速 **~180×** |
+| **4K60 全屏门禁（P010 100%，3 分钟）** | `3840×2160` | **`13.46 ms`**（NGX `13.11 ms`） | **`16.67 ms / 59.998 FPS`** | 10,800 帧稳态；无上限残差 **`0.016 ms`**（NV12 `0.014 ms`） |
+| **4K60 实时流回归（P010 100%）** | `3840×2160` | **`14.53 ms`**（NGX `14.11 ms`） | **`16.35 ~ 16.67 ms / 60.0 FPS`** | 零额外每帧 CPU 拷贝，`sched_ms = 0.04 ms`，`late_drops = 0` |
+| **4K60 + 90% 动态 Subrect + `EditJoint`** | `3456×1952` | **`12.58 ms`**（NGX `11.48 ms`） | **`16.67 ms / 60.0 FPS`** | `EditJoint` + 输出仅 `0.72 ms` |
+| **4K → 2K 动态 Subrect** | `2560×1440` | **`6.26 ms`** | **60.0 FPS 满帧** | 窗口自适应典型负载 |
+| **4K → 1080p 动态 Subrect + `EditJoint`** | `1920×1080` | **`3.88 ~ 4.20 ms`** | **60.0 FPS 满帧** | 噪点沸腾/时域稳定度追平 4K→1080 超采，耗时降 ~3.5× |
+| **4K → 720p 下限 Subrect** | `1280×720` | **`2.21 ms`** | **60.0 FPS 满帧** | 窗口自适应最小下限 |
+| **原画直通（热身期 / `enabled=0`）** | `3840×2160` | **`0.32 ms`** | **60.0 FPS 满帧** | 冷启动 **`0.52 ~ 0.72 s`** 出首帧；同进程切视频/切格式 **`~25 ms`** |
+| **动态 Subrect 热切换延迟** | 任意 16px 对齐 | **`0.69 ~ 1.10 ms`** | **零掉帧** | 对比重建 Feature（`172 ~ 196 ms`）提速 ~180× |
 
-### 2. 三种路线在 4K60 P010 100% 下的横向对比（同机同 `310.9.16 CC-S`）
+### 2. 1080p 多层串联对比（`tools\run_engine_selftest.bat`，稳态 60 帧）
 
-| 路线 | 瓶颈来源 | 4K 100% 实测表现 |
-| --- | --- | --- |
-| **方案 B：独立 D3D12 渲染器** | 仅 D3D12 上传 + NGX + Present | **`60.0 FPS` 满帧**（`gpu_hw 13.5–14.6 ms`，无上限残差 `0.016 ms`） |
-| **方案 A：MPC-VR 零拷贝桥接** | `CBaseRenderer` 同步链 + CPU 上传 + D3D11VP（残差 ~`4.1 ms`） | 90% 稳 60 FPS；100% 约 `53–56 FPS`（见 [`docs/dlssnr-zero-copy-probe.md`](docs/dlssnr-zero-copy-probe.md)） |
-| **传统 Transform 滤镜（异步双缓冲）** | 25 MB GPU→CPU 回读 + 上下游串行 | 75% 稳 60 FPS；100% 约 `40–50 FPS` |
-
-### 3. 1080p 多层串联代价（`310.9.16 CC-S` 实测 vs 旧 `310.8.0 HT`）
-
-最新 `tools\run_engine_selftest.bat` 在 **1920×1080** 下的 `310.9.16 CC-S` 实测（每档稳态 60 帧）：
-
-| 层数 | `310.9.16 CC-S` 引擎耗时（现行默认） | 旧 `310.8.0 HT` 历史耗时 | 1080p60 能否满帧 |
+| 层数 | `310.9.16 CC-S`（现行默认） | `310.8.0 HT`（旧重网络） | 1080p60 能否满帧 |
 | --- | ---: | ---: | --- |
-| 1（默认） | **`5.46 ms`** | 9.2 ms | **满帧 60 FPS**（余量充足） |
-| 2 | **`9.75 ms`** | 17.6 ms | **满帧 60 FPS**（新模型 2 层也进了 16.7 ms 内！） |
+| 1（默认） | **`5.46 ms`** | 9.2 ms | **满帧 60 FPS** |
+| 2 | **`9.75 ms`** | 17.6 ms | **满帧 60 FPS** |
 | 3 | **`14.08 ms`** | 26.0 ms | **满帧 60 FPS** |
 | 4 | **`18.39 ms`** | 34.5 ms | ~54 fps |
 
-> 4K 下多层串联：单层 `CC-S` 约 `13.5 ~ 14.6 ms`，2 层在 4K 100% 约 `33.5 ms`（~30 FPS）；配合 75% 动态 Subrect（`2880×1616`）约 `17.8 ms`，窗口自适应小窗下可跑 60 FPS。光流 `flow != 0` 在 4K 90% 下约 `31–39 FPS`。
-
-**第二层不会额外引入闪烁**（`engine_selftest` 实测）：1920×1080 60 帧稳态下，1 层与 2 层的逐帧等级标准差仅为 **0.018 / 0.026** 灰阶（峰峰值 **0.078 / 0.108**），证明"每层一个独立 NGX 特征"有效隔离了时域递归增益。
-
-### 4. 降分辨率处理与边缘感知 `EditJoint`（消除 2px 棋盘格）
-
-旧版做法直接缩放网络输出会导致细节丢失，而仅用简单双线性/Lanczos 降采样 + 常规放大又会在平滑渐变区放大 DLSSNR 神经输出的 **2px 规则棋盘格与噪点沸腾**。
-现行默认 `procups=2` 采用 **Log2 改变量场 + 5×5 可分离边缘感知联合双边滤波 `EditJoint`（σs=0.9, σr=0.5）**：
-- 全分辨率原帧始终保留，只重建网络引入的平滑增益场并乘回原帧，高频边缘完全无损；
-- 2D FFT 频谱与光流二阶时域闪烁实测：2px 棋盘格峰值能量从 `4.05` 压低至 `1.13`，1080p Subrect 的时域稳定度（`8.35` / `2.941`）追平 **4K 处理后下采 1080p**（`8.33` / `2.948`），而 GPU 耗时仅需 **`~4.2 ms`**（对比 4K 原生 `14 ms`）。
-
-### 5. 引擎跟不上时：丢帧保同步 & 传统滤镜两帧异步流水线
-
-- **`dropframes=1`（默认，传统 Transform 滤镜）**：当极高负载（如 4K 多层或 4K+旧 `HT` 网络）超过帧间隔时，按参考时钟丢弃注定过期的帧，确保音画同步不漂移；引擎跟得上时一帧不丢。
-- **异步两帧双缓冲流水线（传统 Transform 滤镜）**：已落地实现（`engine_selftest` 验证与同步路径逐位一致 `Y max=0, UV max=0`），把 CPU 上传/回读与 GPU 推理重叠；在方案 B 独立渲染器中进一步升级为 **2-in-flight Waitable SwapChain 直出**，彻底消除 GPU→CPU 回读。
-
-*(早期 `310.8.0` 单线程时代的历史基线数据、BT.709 整数转换推导、外推标定与旧对比记录完整保留在 [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md) 与 [`docs/phase0-d3d12-swapchain-gate.md`](docs/phase0-d3d12-swapchain-gate.md) / [`docs/phase1-d3d12-directshow-renderer.md`](docs/phase1-d3d12-directshow-renderer.md) 中。)*
+- **时域稳定性**：1920×1080 60 帧稳态下，1 层 / 2 层平坦区逐帧标准差仅 **0.018 / 0.026** 灰阶（峰峰值 **0.078 / 0.108**）。
+- **4K 高负载项**：4K 100% 2 层 `gpu_hw ≈ 33.5 ms`（~30 FPS），4K 75% 2 层约 `17.8 ms`；光流 `flow != 0` 在 4K 90% 下约 `31–39 FPS`。
+- **`EditJoint` 去棋盘格效果**（2D FFT 频谱 & 光流二阶时域闪烁实测）：2px 棋盘格峰值能量 `4.05 → 1.13`，1080p Subrect 时域沸腾指标（`8.35 / 2.941`）追平 4K 处理后下采 1080p（`8.33 / 2.948`）。
+- 完整探针与阶段报告见 [`docs/dlssnr-zero-copy-probe.md`](docs/dlssnr-zero-copy-probe.md)、[`docs/phase0-d3d12-swapchain-gate.md`](docs/phase0-d3d12-swapchain-gate.md)、[`docs/phase1-d3d12-directshow-renderer.md`](docs/phase1-d3d12-directshow-renderer.md) 与 [`docs/ENGINEERING_NOTES.md`](docs/ENGINEERING_NOTES.md)。
 
 ---
 
-## 实现说明
-
-`dlssnr_dshow.cpp` 完全自包含：Windows SDK 有 `strmbase.lib` 但**没有 `streams.h`**，也没有 ATL，
-所以 `CTransformFilter` 系列用不了 —— 滤镜直接实现 `IPin` / `IMemInputPin` / `IBaseFilter`，
-只复用系统自带的 `CLSID_MemoryAllocator`。引擎（`dlssnr_engine.cpp`）自带 D3D12 + NGX，不依赖外部宿主。
-
-踩过的坑都记在源码注释里：**注册必须设 `REG_PINFLAG_B_OUTPUT`**（否则滤镜没有输出引脚，而 `GraphBuilder`
-不读这个标志 —— 手工搭图测试全绿、真播放器却全败）、**输出引脚不能缓存媒体类型**、**必须自建 MemoryAllocator**
-（EVR 的分配器在 commit 前 `cbBuffer` 读作 0）、**绝不要伪造分辨率**。
-引擎的生命周期约束（NGX 每进程只能初始化一次、`nvngx_dlssnr.dll` 必须常驻）写在 `src\dlssnr_engine.h` 顶部。
-
-多层串联的硬约束同样写在源码注释里：**每层一个 NGX 特征**（两层共用一个会让平坦区按帧频脉动，理由见上）；
-**两张 RGBA 乒乓纹理必须同时可读可写**（原来只有输入那张有 UAV，第 2 层根本没有地方可写 ——
-这个坑是把固定描述符表重排成"两张都有 SRV + UAV"时才暴露出来的，而且绑错槽位的老后果就是
-"画面照常、效果全无"，只有像素级自检能发现）；**整条链录进同一条命令列表**，
-所以每帧的**固定开销**（上传、fence 等待、回读）与层数无关，随层数线性增长的只有神经推理本身。
-
----
-
-## 工具
-
-`tools\` 里每个脚本都对应一件可复现的事，没有一次性脚本：
+## 验证与工具
 
 | 用途 | 入口 | 说明 |
 | --- | --- | --- |
-| 构建 / 注册（引擎+旧滤镜） | `tools\build.bat`、`tools\register_filter.bat` | 编译 `app\dlssnr_dshow.dll`、注册传统 Transform 滤镜 |
-| 构建 / 注册（方案 B 渲染器） | `tools\build_renderer_d3d12.bat`、`tools\register_renderer_d3d12.bat` | 编译与注册独立纯 D3D12 渲染器 `app\DlssNrRenderer64.ax` |
-| 方案 B 渲染器回归（GPU） | `tools\test_renderer_clock.cpp`、`test_renderer_padding.cpp`、`test_renderer_stream.cpp` | 验证 30fps 时钟/暂停 Seek/V3 暂停刷新、Stride/Padding、对比预览与 `GetCurrentImage` |
-| 纯 D3D12 门禁基准（GPU） | `tools\build_bench_d3d12_swapchain.bat` | 独立 SwapChain 4K60 门禁与无上限吞吐残差测试 |
-| 实时遥测 | `python tools\read_telemetry.py` | 读滤镜发布的共享内存，就是面板状态页那组数 |
-| 引擎自检（GPU） | `tools\run_engine_selftest.bat` | 断言「引擎确实改变画面」「参数确实生效」「多层 / 降采样 / 异步双缓冲逐位一致 / 双次 Shutdown / preset」 |
-| 输出回归（GPU） | `tools\run_verify_paths.bat` | 7 种配置的 NV12 **哈希**对冻结基线，改 shader 后逐字节验证；带 `bench` 参数出 1080p/4K 的 ms/帧 |
-| CPU 属性测试（58 项） | `tools\run_property_tests.bat` | 不需要 GPU、不需要 DLL：层/ini、自适应分辨率上限与防抖、模型标签、NV12/P010 边界、丢帧策略、SIMD 逐字节、COM |
-| 丢帧策略仿真 | `python tools\drop_policy_sim.py` | 离线跑 `dropframes=0/1` 的滞后曲线 |
-| 性能基准 | `tools\bench_engine.py`、`tools\bench_procscale.cpp` | 4K/几何基准、降采样基准（数字进了上一节） |
-| 光流实验 | `tools\run_exp_antiflicker.bat` | 四种运动矢量策略（MV=0 / HLSL / NVOF / Oracle）的数值对比 |
-| 对比视频 | `tools\run_exp_video.bat` | 生成 `out\cmp_flow_*.mp4`（四宫格并排） |
-| DLL 侦查 | `python tools\inspect_nr_dll.py`、`check_dlssnr_update.py` | 读 `nvngx_dlssnr.dll` 里的 `WEIGHTS_*` 名与版本 |
-| 外推标定 | `tools\extrap_*.py` | 外推倍率的拟合数据（`docs/ENGINEERING_NOTES.md` 第 11 节） |
-
-`out\` 是生成物目录（对比视频与预览帧），不进版本库。
-## 引擎版本检查
-
-引擎本体不在本仓库里（见 [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)），于是"我手上这版
-`nvngx_dlssnr.dll` 是不是最新的"没有官方页面可查：NVIDIA 的 DLSS SDK 仓库里**没有** NR 这一个
-DLL，NR 的版本是跟着游戏更新发出去的。`tools\check_dlssnr_update.py` 把两件事对起来：
-
-- **本地 DLL 的版本** —— 读它自己的 `RT_VERSION` 资源（与 `tools\inspect_nr_dll.py` 同一套
-  解析，不按文件名、也不按文件大小猜）；
-- **社区镜像 [RankFTW/RHI](https://github.com/RankFTW/RHI) 的清单** —— `dlss_manifest.json`
-  的 `dlssnr` 段，加上 `rhi-repo` 的 `dlssnr-*` tag 列表（tag 有时比 manifest 早几天出现）。
-
-```
-tools\check_dlssnr_update.bat                  ← 双击也行，带暂停
-python tools\check_dlssnr_update.py            ← 本地 + 镜像，人读
-python tools\check_dlssnr_update.py --json     ← 给脚本吃
-python tools\check_dlssnr_update.py --no-tags  ← 只问 manifest
-```
-
-退出码：`0` 已是最新 / `10` 有新版 / `11` 本地比镜像还新（值得回报上游）/ `2` DLL 读不出来。
-它只发两个请求（`raw.githubusercontent.com` 与 `api.github.com`），不下载、不替换、不加载任何 DLL。
-
-**版本号更高不等于该换。** 各构建带的网络与内核不一样：310.8.0 只有 `WEIGHTS_HT`，310.9.16
-多一个 `WEIGHTS_CC_SMALL_FP8`（面板「模型」一行里的 `CC-S` 段就是它）；架构覆盖也不同
-（310.8.0 只给 RTX 50，310.8.2 / 310.8.3 覆盖 20/30/40/50）。换之前先
-`python tools\inspect_nr_dll.py 候选DLL` 看它到底带了什么，换完在面板状态页确认引擎真的建起来了。
+| 构建 / 注册 | `tools\build.bat`、`tools\build_renderer_d3d12.bat`、`tools\register_renderer_d3d12.bat` | 编译与注册引擎 DLL 与方案 B 渲染器 |
+| CPU 属性测试（58 项） | `tools\run_property_tests.bat` | 无 GPU 依赖：INI/层逻辑、自适应分辨率与防抖、NV12/P010 边界、丢帧策略、SIMD 逐字节、COM |
+| GPU 引擎自检 | `tools\run_engine_selftest.bat` | 像素级校验参数生效、多层独立性、异步双缓冲逐位一致、模型预设与双次 Shutdown |
+| 方案 B 渲染器回归 | `tools\test_renderer_clock.cpp`、`test_renderer_padding.cpp`、`test_renderer_stream.cpp` | 30fps 时钟/暂停 Seek/V3 暂停刷新、Padding/Stride、对比预览与 `GetCurrentImage` |
+| 纯 D3D12 门禁基准 | `tools\build_bench_d3d12_swapchain.bat` | 独立 SwapChain 4K60 门禁与无上限残差测量 |
+| 实时遥测 | `python tools\read_telemetry.py` | 读取共享内存实时指标 |
+| DLL 侦查与更新检查 | `python tools\inspect_nr_dll.py`、`tools\check_dlssnr_update.bat` | 解析本地 `nvngx_dlssnr.dll` 内置权重并对照 RankFTW/RHI 清单检查新版（不下载/不替换 DLL） |
 
 ---
 
 ## 致谢
 
-这个滤镜能跑起来，靠的是有人先把路走出来 —— 其中第一位是 **RankFTW / [RHI](https://github.com/RankFTW/RHI)**。
+本项目能够顺利推进，首要致谢 **RankFTW / [RHI](https://github.com/RankFTW/RHI)**。
 
-**RankFTW / RHI** 是社区里唯一把 DLSS「NR」运行时**按版本索引**起来的镜像：
-`dlss_manifest.json` 列出每个 `dlssnr` 构建及其版本标签，`rhi-repo` 用 `dlssnr-310.9.16`、
-`dlssnr-310.8.SF-v2`、`dlssnr-310.8.Lecram` 这样的 tag 各自独立发布。而 NVIDIA 自己的
-[DLSS SDK 仓库](https://github.com/NVIDIA/DLSS) 里根本没有 NR 这一个 DLL —— 它跟着游戏更新下发，
-既没有公开下载页，也没有版本目录。**没有 RHI 这份清单，本项目连"310.8.0 和 310.9.16 差在哪里、
-哪一版覆盖哪些架构、手上这版是不是最新"都无从对照。** 引擎开发期逐版对照、多模型选择
-（`自动` / `HT` / `CC-S`），以及上面那个版本检查，数据来源都是它。
+**RankFTW / RHI** 是社区唯一将 DLSS「NR」运行时按版本索引起来的镜像（`dlss_manifest.json` 与 `rhi-repo` 的 `dlssnr-*` tag）。由于 NVIDIA 官方 [DLSS SDK](https://github.com/NVIDIA/DLSS) 不提供 NR DLL 与版本目录，本项目的逐版对照（310.8.0 `HT` vs 310.9.16 `CC-S`）、多模型切换及 `check_dlssnr_update.py` 均得益于此。
 
-致谢不等于授权：**RHI 是社区宿主，不是 NVIDIA 的发布渠道**。镜像上的文件版权仍归 NVIDIA，
-本仓库据此**不收录、也不再分发**任何 NVIDIA 二进制（见 [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)）；
-镜像的清单本身也不带 checksum，所以脚本只读版本号，不拿它当完整性凭据 —— 要校验字节，
-请用 GitHub release asset 自带的 digest 或你自己的哈希。
+> 致谢不等于授权：镜像上的二进制版权仍归 NVIDIA，本仓库据此**不收录、也不再分发任何 NVIDIA 文件**（见 [`docs/THIRD_PARTY.md`](docs/THIRD_PARTY.md)）。
 
 ---
 
