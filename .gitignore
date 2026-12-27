@@ -25,6 +25,7 @@ dlssnr_host.dll
 dlssnr_dshow.dll
 app/MpcVideoRenderer64.ax
 app/MpcVideoRenderer64.ax.manifest
+app/DlssNrRenderer64.ax
 .mcp-trash/
 
 # --- SDKs, if anyone drops them here locally ------------------------------

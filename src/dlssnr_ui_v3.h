@@ -64,6 +64,16 @@ static void DlssNrApplyProcScale(bool en, int v, bool p) {
     v = dlssnr::LayerClampInt(v, 25, 100); Engine::Instance().SetProcScale(en, v);
     if (p) { DlssNrIniWriteInt(L"procenable", en ? 1 : 0); DlssNrIniWriteInt(L"procscale", v); }
 }
+static void DlssNrApplyResCap(int m, bool p) {
+    m = dlssnr::ClampResCapMode(m); Engine::Instance().SetResCapMode(m);
+    if (p) DlssNrIniWriteInt(L"rescap", m);
+    DlssNrRefreshSinks(p);
+}
+static void DlssNrApplyResCapMultiply(bool on, bool p) {
+    Engine::Instance().SetResCapMultiply(on);
+    if (p) DlssNrIniWriteInt(L"rescapmul", on ? 1 : 0);
+    DlssNrRefreshSinks(p);
+}
 static bool DlssNrModelAvailable(int preset, const dlssnr::DllWeight* w, int n) {
     if (preset == 0) return true;
     const char* need = dlssnr::ModelResource(preset);
@@ -101,6 +111,7 @@ static void HostReadSnapshot(void*, gui::PanelSnapshot* out) {
     out->pctIntensity = l.pctIntensity; out->pctTone = l.pctTone; out->pctStruct = l.pctStruct;
     out->pctSkin = l.pctSkin; out->autoMask = l.autoMask != 0;
     out->dropFrames = e.OptDropFrames(); out->procEnabled = e.OptProcEnabled(); out->procScale = e.OptProcScale();
+    out->resCapMode = e.OptResCapMode(); out->resCapMultiply = e.OptResCapMultiply();
     out->procUps = e.OptProcUps(); out->modelPreset = e.OptModel(); out->flowMode = e.OptFlow();
     out->hdrProtectPct = e.OptHdrProtect();
     out->lang = g_uiLang; out->skin = g_uiSkin; out->autoShow = DlssNrAutoshow(); out->compareOpen = DlssNrPreviewWant();
@@ -166,6 +177,8 @@ static gui::PanelHost DlssNrMakePanelHost() {
     h.resetLayer    = [](void*) { auto& e = Engine::Instance(); auto d = dlssnr::LayerDefault(); DlssNrApply(e.OptEnabled(), d.style, d.pctIntensity, d.pctTone, d.pctStruct, d.pctSkin, d.autoMask != 0, true); };
     h.setDropFrames = [](void*, bool on) { DlssNrApplyDrop(on, true); };
     h.setProcScale  = [](void*, bool en, int v, bool c) { DlssNrApplyProcScale(en, v, c); };
+    h.setResCapMode = [](void*, int m) { DlssNrApplyResCap(m, true); };
+    h.setResCapMul  = [](void*, bool on) { DlssNrApplyResCapMultiply(on, true); };
     h.setProcUps    = [](void*, int m) { DlssNrApplyProcUps(m, true); };
     h.setModel      = [](void*, int p) { DlssNrApplyModel(p, true); };
     h.setFlow       = [](void*, int m) { DlssNrApplyFlow(m, true); };
@@ -174,6 +187,7 @@ static gui::PanelHost DlssNrMakePanelHost() {
         Engine::Instance().SetLayerCount(1); auto d = dlssnr::LayerDefault();
         DlssNrApply(true, d.style, d.pctIntensity, d.pctTone, d.pctStruct, d.pctSkin, d.autoMask != 0, true);
         DlssNrApplyDrop(true, true); DlssNrApplyProcScale(false, 50, true); DlssNrApplyExtrap(100, true);
+        DlssNrApplyResCap(0, true); DlssNrApplyResCapMultiply(true, true);
         DlssNrApplyProcUps(2, true); DlssNrApplyFlow(0, true); DlssNrApplyHdrProtect(90, true); DlssNrApplyModel(0, true);
     };
     h.setCompareActive = [](void*, bool on) { DlssNrPreviewSetWant(on); };

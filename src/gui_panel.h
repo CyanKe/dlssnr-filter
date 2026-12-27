@@ -37,6 +37,8 @@ enum PanelId {
     kIdChkProc      = 142,
     kIdSldProcScale = 143, // 25..100 step 5, default 50
     kIdDropUps      = 144, // Dropdown: Classic / Ratio / Edge-aware
+    kIdDropResCap   = 145, // Dropdown: Source video / Match monitor / Match window
+    kIdChkResMul    = 146, // Checkbox: Multiply cap with manual procscale
     kIdSecEngine     = 150, // Collapsible: 高级引擎设置
     kIdDropModel     = 151, // Dropdown: Model preset
     kIdDropFlow      = 152, // Dropdown: Optical flow (Off / HLSL / NVOF)
@@ -62,6 +64,8 @@ struct PanelSnapshot {
     bool dropFrames   = true;
     bool procEnabled  = false;
     int  procScale    = 50;    // 25..100
+    int  resCapMode   = 0;     // 0=Source video, 1=Monitor, 2=Window
+    bool resCapMultiply = true;
     int  procUps      = 2;     // 0=Classic, 1=Ratio, 2=Edge-aware
     int  modelPreset   = 0;     // 0..8
     int  flowMode      = 0;     // 0=Off, 1=HLSL, 2=NVOF
@@ -116,6 +120,8 @@ struct PanelHost {
     void (*resetLayer)(void* ctx) = nullptr;
     void (*setDropFrames)(void* ctx, bool on) = nullptr;
     void (*setProcScale)(void* ctx, bool enabled, int pct, bool commit) = nullptr;
+    void (*setResCapMode)(void* ctx, int mode) = nullptr;
+    void (*setResCapMul)(void* ctx, bool on) = nullptr;
     void (*setProcUps)(void* ctx, int mode) = nullptr;
     void (*setModel)(void* ctx, int preset) = nullptr;
     void (*setFlow)(void* ctx, int mode) = nullptr;
@@ -775,7 +781,14 @@ struct Panel {
         scene.AddDivider(x0, x1, y, th.gapMd, th.gapSm);
         // Collapsible 0: 性能与同步
         wchar_t perfSum[96];
-        if (snap.procEnabled) {
+        if (snap.resCapMode != 0) {
+            if (snap.procEnabled)
+                _snwprintf_s(perfSum, _countof(perfSum), _TRUNCATE, L"%s \x00B7 %d%%",
+                             ResCapName(snap.resCapMode), snap.procScale);
+            else
+                _snwprintf_s(perfSum, _countof(perfSum), _TRUNCATE, L"%s \x00B7 %s",
+                             ResCapName(snap.resCapMode), UpsName(snap.procUps));
+        } else if (snap.procEnabled) {
             _snwprintf_s(perfSum, _countof(perfSum), _TRUNCATE, L"%d%% · %s",
                          snap.procScale, UpsName(snap.procUps));
         } else {
@@ -788,6 +801,9 @@ struct Panel {
         if (secOpen[0]) {
             scene.AddCheckRow(kIdChkDrop, x0, x1, y, th,
                               Tr(L"丢帧保同步", L"Drop late frames"), snap.dropFrames, true);
+            scene.AddDropdownRow(kIdDropResCap, x0, x1, y, th,
+                                 Tr(L"分辨率上限", L"Resolution cap"),
+                                 ResCapName(snap.resCapMode), true);
             scene.AddCheckRow(kIdChkProc, x0, x1, y, th,
                               Tr(L"降分辨率处理", L"Reduce resolution"), snap.procEnabled, true);
             _snwprintf_s(vbuf, _countof(vbuf), _TRUNCATE, L"%d%%", snap.procScale);
@@ -795,10 +811,15 @@ struct Panel {
             scene.AddSliderRow(kIdSldProcScale, x0, x1, y, th,
                                Tr(L"处理分辨率", L"Proc. scale"),
                                snap.procScale, 25, 100, 50, 5, vbuf, snap.procEnabled);
+            if (snap.resCapMode != 0) {
+                scene.AddCheckRow(kIdChkResMul, x0, x1, y, th,
+                                  Tr(L"与手动比例叠乘", L"Multiply with cap"),
+                                  snap.resCapMultiply, snap.procEnabled);
+            }
             y += th.gapSm;
             scene.AddDropdownRow(kIdDropUps, x0, x1, y, th,
                                  Tr(L"上采样", L"Upsampling"),
-                                 UpsName(snap.procUps), snap.procEnabled);
+                                 UpsName(snap.procUps), snap.procEnabled || snap.resCapMode != 0);
         }
         scene.AddDivider(x0, x1, y, th.gapSm, th.gapSm);
         // Collapsible 1: 高级引擎设置
@@ -985,6 +1006,11 @@ struct Panel {
         scene.AddKvRow(x0, x1, y, th, Tr(L"错误信息", L"Errors"),
                        snap.errorText[0] ? snap.errorText : Tr(L"无", L"None"),
                        snap.errorText[0] ? th.pal.err : th.pal.textDim);
+    }
+    const wchar_t* ResCapName(int mode) const {
+        if (mode == 1) return Tr(L"匹配显示器", L"Match monitor");
+        if (mode == 2) return Tr(L"匹配窗口", L"Match window");
+        return Tr(L"跟随原视频", L"Source video");
     }
     const wchar_t* UpsName(int mode) const {
         if (mode == 0) return Tr(L"经典 (不推荐)", L"Classic (not rec.)");
@@ -1294,6 +1320,18 @@ struct Panel {
             if (host.showAbout) host.showAbout(host.ctx, hwnd);
         }
     }
+    void ShowResCapDropdown(const RECT& anchor) {
+        HMENU m = CreatePopupMenu();
+        for (int i = 0; i < 3; ++i)
+            AppendMenuW(m, MF_STRING | (snap.resCapMode == i ? MF_CHECKED : 0), i + 1, ResCapName(i));
+        int cmd = RunPopupAt(m, anchor.left, anchor.bottom - scene.scrollY + 2);
+        if (cmd >= 1 && cmd <= 3) {
+            if (host.setResCapMode) host.setResCapMode(host.ctx, cmd - 1);
+            NotifyChanged();
+            RefreshSnapshot(false);
+            RebuildScene(true);
+        }
+    }
     void ShowUpsDropdown(const RECT& anchor) {
         HMENU m = CreatePopupMenu();
         for (int i = 0; i < 3; ++i)
@@ -1467,7 +1505,14 @@ struct Panel {
             RefreshSnapshot(false);
             RebuildScene(false);
             return;
-        case kIdDropUps:   ShowUpsDropdown(it.rcA);   return;
+        case kIdChkResMul:
+            if (host.setResCapMul) host.setResCapMul(host.ctx, !snap.resCapMultiply);
+            NotifyChanged();
+            RefreshSnapshot(false);
+            RebuildScene(false);
+            return;
+        case kIdDropResCap: ShowResCapDropdown(it.rcA); return;
+        case kIdDropUps:    ShowUpsDropdown(it.rcA);    return;
         case kIdDropModel: ShowModelDropdown(it.rcA); return;
         case kIdDropFlow:  ShowFlowDropdown(it.rcA);  return;
         case kIdActionBar:

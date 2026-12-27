@@ -210,4 +210,138 @@ inline bool ZeroCopyFastOutEligible(int scalePct, bool isHdr, int extrapPct, int
     const int fmtWork = is10Bit ? 24 : 28;
     return (scalePct == 100) && !isHdr && (extrapPct == 100) && (outDxgiFmt == fmtWork);
 }
+// ---- Adaptive display/window resolution cap + 16px alignment + 500ms debounce ----
+enum AdaptiveResMode { kResCapVideo = 0, kResCapMonitor = 1, kResCapWindow = 2 };
+inline int ClampResCapMode(int m) { return m < 0 ? 0 : (m > 2 ? 2 : m); }
+inline int Align16NearestClamp(int v, int lo, int hi) {
+    if (hi < lo) return hi > 0 ? hi : lo;
+    if (v <= lo) return lo;
+    if (v >= hi) return hi;
+    int a = (v + 8) & ~15;
+    if (a < lo) a = (lo + 15) & ~15;
+    if (a > hi) a = hi & ~15;
+    if (a < lo) a = lo;
+    if (a > hi) a = hi;
+    return a;
+}
+struct AdaptiveProcSize {
+    int  w      = 0;
+    int  h      = 0;
+    bool capped = false;
+};
+// Computes effective NGX Subrect processing size:
+//  * Never upscales above source video (1080p on 4K stays 1080p).
+//  * In Monitor/Window cap modes (unless manual procEnabled with multiply=false),
+//    enforces 720p floor when source >= 1280x720 and aligns arbitrary sizes to 16px
+//    (preserving exact 1920x1080 when 16:9 matches a 1080p cap).
+inline AdaptiveProcSize ComputeAdaptiveProcSize(int vidW, int vidH, int resCapMode, bool resCapMultiply,
+                                                bool procEnabled, int procScalePct,
+                                                int monW, int monH, int winW, int winH) {
+    AdaptiveProcSize out{};
+    if (!IsValidVideoGeometry(vidW, vidH)) return out;
+    resCapMode = ClampResCapMode(resCapMode);
+    if (procScalePct < 25) procScalePct = 25;
+    if (procScalePct > 100) procScalePct = 100;
+
+    int capW = vidW, capH = vidH;
+    if (resCapMode == kResCapMonitor) {
+        if (monW > 0 && monH > 0) { capW = monW; capH = monH; }
+    } else if (resCapMode == kResCapWindow) {
+        if (winW > 0 && winH > 0) { capW = winW; capH = winH; }
+        else if (monW > 0 && monH > 0) { capW = monW; capH = monH; }
+    }
+    double capScale = 1.0;
+    if (resCapMode != kResCapVideo && capW > 0 && capH > 0) {
+        const double sx = (double)capW / (double)vidW;
+        const double sy = (double)capH / (double)vidH;
+        const double s = sx < sy ? sx : sy;
+        if (s < 1.0) capScale = s;
+    }
+
+    double effScale = 1.0;
+    bool usedCap = false;
+    if (resCapMode == kResCapVideo) {
+        effScale = procEnabled ? ((double)procScalePct / 100.0) : 1.0;
+    } else if (procEnabled && !resCapMultiply) {
+        // Original procscale mode: manual scale applies directly to source video.
+        effScale = (double)procScalePct / 100.0;
+    } else if (procEnabled && resCapMultiply) {
+        // Multiply mode: cap first, then multiply by manual procscale.
+        effScale = capScale * ((double)procScalePct / 100.0);
+        usedCap = (capScale < 0.9995);
+    } else {
+        effScale = capScale;
+        usedCap = (capScale < 0.9995);
+    }
+
+    // 720p minimum floor for adaptive cap modes (when source video itself is >= 720p).
+    if (resCapMode != kResCapVideo && !(procEnabled && !resCapMultiply) && vidW >= 1280 && vidH >= 720) {
+        const double minSx = 1280.0 / (double)vidW;
+        const double minSy = 720.0  / (double)vidH;
+        const double minS = (minSx > minSy ? minSx : minSy);
+        if (effScale < minS) effScale = minS;
+    }
+
+    if (effScale >= 0.9995) {
+        out.w = vidW; out.h = vidH; out.capped = false;
+        return out;
+    }
+    const int rw = (int)(vidW * effScale + 0.5);
+    const int rh = (int)(vidH * effScale + 0.5);
+    const int d1080W = rw > 1920 ? (rw - 1920) : (1920 - rw);
+    const int d1080H = rh > 1080 ? (rh - 1080) : (1080 - rh);
+    if (d1080W <= 2 && d1080H <= 2 && vidW >= 1920 && vidH >= 1080) {
+        out.w = 1920; out.h = 1080; out.capped = usedCap;
+        return out;
+    }
+    const int minW = (vidW >= 1280 && vidH >= 720 && resCapMode != kResCapVideo && !(procEnabled && !resCapMultiply)) ? 1280 : 16;
+    const int minH = (vidW >= 1280 && vidH >= 720 && resCapMode != kResCapVideo && !(procEnabled && !resCapMultiply)) ? 720 : 16;
+    int aw = Align16NearestClamp(rw, minW, vidW);
+    int ah = Align16NearestClamp(rh, minH, vidH);
+    if (aw >= vidW - 8 && ah >= vidH - 8) { aw = vidW; ah = vidH; usedCap = false; }
+    out.w = aw; out.h = ah; out.capped = usedCap;
+    return out;
+}
+struct ResizeDebouncer {
+    int    activeW = 0, activeH = 0;
+    int    pendingW = 0, pendingH = 0;
+    double pendingSinceMs = 0.0;
+    bool   hasPending = false;
+    bool   initialized = false;
+    void Reset() {
+        activeW = activeH = pendingW = pendingH = 0;
+        pendingSinceMs = 0.0; hasPending = false; initialized = false;
+    }
+    void CommitImmediate(int w, int h) {
+        activeW = w; activeH = h;
+        pendingW = pendingH = 0;
+        pendingSinceMs = 0.0; hasPending = false; initialized = (w > 0 && h > 0);
+    }
+    // Returns true when activeW/activeH changed.
+    bool Update(int wantW, int wantH, bool minimized, double nowMs, double debounceMs = 500.0) {
+        if (minimized || wantW <= 0 || wantH <= 0) {
+            hasPending = false;
+            return false;
+        }
+        if (!initialized) {
+            CommitImmediate(wantW, wantH);
+            return true;
+        }
+        if (wantW == activeW && wantH == activeH) {
+            hasPending = false;
+            return false;
+        }
+        if (!hasPending || wantW != pendingW || wantH != pendingH) {
+            pendingW = wantW; pendingH = wantH;
+            pendingSinceMs = nowMs; hasPending = true;
+            return false;
+        }
+        if (nowMs - pendingSinceMs >= debounceMs) {
+            activeW = pendingW; activeH = pendingH;
+            hasPending = false;
+            return true;
+        }
+        return false;
+    }
+};
 } // namespace dlssnr

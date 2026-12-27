@@ -35,6 +35,11 @@ struct Options {
     int          transferFunc  = 0;     // 0=SDR, 1=ST.2084 PQ, 2=HLG
     float        hdrPeakNits   = 1000.0f;
     int          hdrProtectPct = 90;    // 0..100
+    bool         enabled = true;        // false: original passthrough (no NGX)
+    bool         procEnabled = false;   // manual scale enable (used by D3D12 dynamic Subrect)
+    int          procScalePct = 50;     // 25..100
+    int          resCapMode = 0;        // 0=Source video, 1=Monitor, 2=Window
+    bool         resCapMultiply = true; // true=multiply cap with procscale, false=original procscale
 };
 
 enum ColorMatrix  { kColorBt709 = 0, kColorBt601 = 1, kColorBt2020 = 2 };

@@ -1,5 +1,6 @@
 // dlssnr_engine.cpp -- D3D12 + NGX DLSSNR engine (async double-buffered pipeline).
 #include "dlssnr_engine.h"
+#include "../renderer_d3d12/dlssnr_engine_d3d12_internal.h"
 #include "dlssnr_models.h"
 #include "dlssnr_nvof.h"
 #define WIN32_LEAN_AND_MEAN
@@ -1087,39 +1088,49 @@ static bool CompilePso(const char* src, const char* entry, ID3D12PipelineState**
     if (FAILED(h)) { ELog("CreateComputePipelineState(%s) 0x%08X", name, (unsigned)h); return false; }
     return true;
 }
+static bool EnsureRootSigAndCompiler() {
+    if (!g.rootSig) {
+        D3D12_DESCRIPTOR_RANGE ranges[8] = {};
+        const D3D12_DESCRIPTOR_RANGE_TYPE rTypes[8] = {
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+        };
+        const UINT rRegs[8] = { 0, 1, 0, 1, 2, 3, 4, 2 };
+        D3D12_ROOT_PARAMETER rp[9] = {};
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp[0].Constants = { 0, 0, 8 };
+        rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        for (int i = 0; i < 8; ++i) {
+            ranges[i].RangeType = rTypes[i]; ranges[i].NumDescriptors = 1; ranges[i].BaseShaderRegister = rRegs[i];
+            rp[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            rp[1 + i].DescriptorTable = { 1, &ranges[i] };
+            rp[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        }
+        D3D12_ROOT_SIGNATURE_DESC rs{ 9, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
+        ID3DBlob* sig = nullptr, * err = nullptr;
+        if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
+            ELog("SerializeRootSignature failed: %s", err ? (const char*)err->GetBufferPointer() : "?");
+            if (err) err->Release();
+            return false;
+        }
+        HRESULT hr = g.dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g.rootSig));
+        sig->Release();
+        if (FAILED(hr)) { ELog("CreateRootSignature 0x%08X", (unsigned)hr); return false; }
+    }
+    if (!g.d3dcompiler) {
+        g.d3dcompiler = LoadLibraryW(L"d3dcompiler_47.dll");
+        if (!g.d3dcompiler) { ELog("d3dcompiler_47.dll missing"); return false; }
+    }
+    if (!g.fnD3DCompile) {
+        g.fnD3DCompile = (FnD3DCompile)GetProcAddress(g.d3dcompiler, "D3DCompile");
+        if (!g.fnD3DCompile) { ELog("D3DCompile not found"); return false; }
+    }
+    return true;
+}
 static bool CreateRootSigAndCorePipelines() {
-    D3D12_DESCRIPTOR_RANGE ranges[8] = {};
-    const D3D12_DESCRIPTOR_RANGE_TYPE rTypes[8] = {
-        D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        D3D12_DESCRIPTOR_RANGE_TYPE_UAV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-        D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
-        D3D12_DESCRIPTOR_RANGE_TYPE_SRV, D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
-    };
-    const UINT rRegs[8] = { 0, 1, 0, 1, 2, 3, 4, 2 };
-    D3D12_ROOT_PARAMETER rp[9] = {};
-    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    rp[0].Constants = { 0, 0, 8 };
-    rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    for (int i = 0; i < 8; ++i) {
-        ranges[i].RangeType = rTypes[i]; ranges[i].NumDescriptors = 1; ranges[i].BaseShaderRegister = rRegs[i];
-        rp[1 + i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        rp[1 + i].DescriptorTable = { 1, &ranges[i] };
-        rp[1 + i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-    }
-    D3D12_ROOT_SIGNATURE_DESC rs{ 9, rp, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE };
-    ID3DBlob* sig = nullptr, * err = nullptr;
-    if (FAILED(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err))) {
-        ELog("SerializeRootSignature failed: %s", err ? (const char*)err->GetBufferPointer() : "?");
-        if (err) err->Release();
-        return false;
-    }
-    HRESULT hr = g.dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g.rootSig));
-    sig->Release();
-    if (FAILED(hr)) { ELog("CreateRootSignature 0x%08X", (unsigned)hr); return false; }
-    g.d3dcompiler = LoadLibraryW(L"d3dcompiler_47.dll");
-    if (!g.d3dcompiler) { ELog("d3dcompiler_47.dll missing"); return false; }
-    g.fnD3DCompile = (FnD3DCompile)GetProcAddress(g.d3dcompiler, "D3DCompile");
-    if (!g.fnD3DCompile) { ELog("D3DCompile not found"); return false; }
+    if (!EnsureRootSigAndCompiler()) return false;
     const std::string srcIn  = std::string(kHlslCommon) + kSrcToRgba;
     const std::string srcOut = std::string(kHlslCommon) + kSrcFromRgba;
     struct { const char* src; const char* entry; ID3D12PipelineState** out; const char* name; } jobs[] = {
@@ -1130,7 +1141,7 @@ static bool CreateRootSigAndCorePipelines() {
         { srcOut.c_str(), "edit_pack",              &g.psoEditPack,    "edit_pack" },
         { srcOut.c_str(), "rgba_to_nv12_edit",      &g.psoNv12Edit,    "rgba_to_nv12_edit" },
     };
-    for (auto& j : jobs) if (!CompilePso(j.src, j.entry, j.out, j.name)) return false;
+    for (auto& j : jobs) if (!*j.out && !CompilePso(j.src, j.entry, j.out, j.name)) return false;
     return true;
 }
 static bool EnsureFlowPsos() {
@@ -1715,6 +1726,7 @@ bool Init(int width, int height, const wchar_t* moduleDir, const char* logPath,
             g.modelPreset = 0; g.modelFellBack = true;
         }
     }
+    if (!D3D12WaitIdle()) { ELog("d3d12 direct: idle wait failed before init"); return false; }
     Shutdown();
     if (!TryInitNgx()) return false;
     AcquireSRWLockShared(&g_optLock);
@@ -2481,4 +2493,5 @@ bool ProcessSharedRgba(HANDLE hInTex, HANDLE hOutTex, int inDxgiFmt, int outDxgi
     zCpuEval += evalCpuMs;           zCpuEvalN++;
     return true;
 }
+#include "../renderer_d3d12/dlssnr_engine_d3d12.inl"
 }  // namespace dlssnr

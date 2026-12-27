@@ -12,7 +12,9 @@
 #include <string.h>
 #include <math.h>
 #include <string>
+#include <vector>
 #include "dlssnr_engine.h"
+#include "../renderer_d3d12/dlssnr_engine_d3d12_internal.h"
 #include "dlssnr_models.h"
 #include "dlssnr_logic.h"
 #if defined(_M_X64) || defined(_M_IX86)
@@ -408,6 +410,8 @@ struct Config {
     int  maxLagMs = 0;
     bool procEnabled = false;
     int  extrapPct = 100, procUps = 2, procScale = 50, model = 0, flow = 0, hdrProtect = 90;
+    int  resCapMode = 0;
+    bool resCapMultiply = true;
 };
 static Config ReadConfig() {
     Config c;
@@ -438,6 +442,8 @@ static Config ReadConfig() {
     c.model       = dlssnr::ModelClamp(rInt(L"model", 0));
     c.flow        = dlssnr::LayerClampInt(rInt(L"flow",       0),   0, 2);
     c.hdrProtect  = dlssnr::LayerClampInt(rInt(L"hdrprotect",90),   0, 100);
+    c.resCapMode  = dlssnr::ClampResCapMode(rInt(L"rescap",   0));
+    c.resCapMultiply = rInt(L"rescapmul", 1) != 0;
     return c;
 }
 static double NowMsLocal() {
@@ -478,12 +484,16 @@ public:
     void RequestInit(int w, int h, int want10Bit = -1) {
         EnterCriticalSection(&m_reqLock);
         m_wantW = (LONG)w; m_wantH = (LONG)h;
-        m_wantScale = (LONG)ProcScalePct(); m_wantModel = (LONG)m_optModel;
+        m_wantScale = m_directSubrectMode ? 100 : (LONG)ProcScalePct();
+        m_wantModel = (LONG)m_optModel;
         if (want10Bit >= 0) m_want10Bit = (LONG)(want10Bit ? 1 : 0);
         LeaveCriticalSection(&m_reqLock);
         if (m_evtWake) SetEvent(m_evtWake);
     }
+    void SetDirectSubrectMode(bool on) { m_directSubrectMode = on; }
+    bool DirectSubrectMode() const     { return m_directSubrectMode; }
     bool   Ready() const           { return m_ready; }
+    bool   PassthroughReady() const{ return m_passthroughReady && dlssnr::D3D12PassthroughReady(); }
     bool   Is10Bit() const         { return m_is10Bit; }
     bool   Failed() const          { return m_failed; }
     int    Width() const           { return m_w; }
@@ -503,9 +513,30 @@ public:
     int  OptProcScale() const   { return m_optProcScale; }
     int  ProcScalePct() const   { return m_optProcEnabled ? m_optProcScale : 100; }
     int  Scale() const          { return m_scale; }
-    int  AppliedScale() const   { return m_appliedScale; }
-    int  AppliedW() const       { return dlssnr::ProcWidth(); }
-    int  AppliedH() const       { return dlssnr::ProcHeight(); }
+    int  AppliedScale() const   {
+        if (m_directSubrectMode && m_w > 0) {
+            int sw = 0, sh = 0;
+            if (dlssnr::D3D12ActiveSubrect(&sw, &sh) && sw > 0)
+                return dlssnr::LayerClampInt((int)((double)sw * 100.0 / (double)m_w + 0.5), 1, 100);
+        }
+        return m_appliedScale;
+    }
+    int  AppliedW() const       {
+        if (m_directSubrectMode) {
+            int sw = 0, sh = 0;
+            if (dlssnr::D3D12ActiveSubrect(&sw, &sh) && sw > 0) return sw;
+        }
+        return dlssnr::ProcWidth();
+    }
+    int  AppliedH() const       {
+        if (m_directSubrectMode) {
+            int sw = 0, sh = 0;
+            if (dlssnr::D3D12ActiveSubrect(&sw, &sh) && sh > 0) return sh;
+        }
+        return dlssnr::ProcHeight();
+    }
+    int  OptResCapMode() const     { return m_resCapMode; }
+    bool OptResCapMultiply() const { return m_resCapMultiply; }
     int  OptFlow() const        { return m_flowMode; }
     int  OptProcUps() const     { return m_procUps; }
     int  OptHdrProtect() const  { return m_hdrProtect; }
@@ -528,7 +559,16 @@ public:
         m_optProcEnabled = enabled; m_optProcScale = pct;
         const bool changed = ((m_optProcEnabled ? m_optProcScale : 100) != before);
         LeaveCriticalSection(&m_optLock);
-        if (changed) RequestInit((int)m_w, (int)m_h);
+        PushOptions();
+        if (changed && !m_directSubrectMode) RequestInit((int)m_w, (int)m_h);
+    }
+    void SetResCapMode(int mode) { SetIntOpt(m_resCapMode, dlssnr::ClampResCapMode(mode)); }
+    void SetResCapMultiply(bool on) {
+        EnterCriticalSection(&m_optLock);
+        const bool ch = (m_resCapMultiply != on);
+        m_resCapMultiply = on;
+        LeaveCriticalSection(&m_optLock);
+        if (ch) PushOptions();
     }
     void SetColorSpace(int matrix, bool fullRange, int tf, float peakNits, bool isExplicit) {
         matrix = (matrix < 0 || matrix > 2) ? 0 : matrix;
@@ -555,7 +595,7 @@ public:
     void SetProcUps(int mode)    { SetIntOpt(m_procUps,    dlssnr::LayerClampInt(mode, 0, 2)); }
     void SetExtrap(int pct)      { SetIntOpt(m_extrapPct,  dlssnr::LayerClampInt(pct, 100, 400)); }
     void SetHdrProtect(int pct)  { SetIntOpt(m_hdrProtect, dlssnr::LayerClampInt(pct, 0, 100)); }
-    void SetEnabled(bool en)     { EnterCriticalSection(&m_optLock); m_optEnabled = en; LeaveCriticalSection(&m_optLock); InterlockedIncrement(&m_paramRev); }
+    void SetEnabled(bool en)     { EnterCriticalSection(&m_optLock); m_optEnabled = en; LeaveCriticalSection(&m_optLock); PushOptions(); }
     void SetModel(int preset) {
         preset = dlssnr::ModelClamp(preset);
         EnterCriticalSection(&m_optLock);
@@ -578,6 +618,8 @@ public:
             m_flowMode  = dlssnr::LayerClampInt(c.flow, 0, 2);
             m_hdrProtect = dlssnr::LayerClampInt(c.hdrProtect, 0, 100);
             m_optModel  = dlssnr::ModelClamp(c.model);
+            m_resCapMode = dlssnr::ClampResCapMode(c.resCapMode);
+            m_resCapMultiply = c.resCapMultiply;
         }
         LeaveCriticalSection(&m_optLock);
         if (first) PushOptions();
@@ -690,6 +732,9 @@ private:
         o.extrapPct = m_extrapPct; o.procUps = m_procUps; o.flowMode = m_flowMode;
         o.colorMatrix = m_colorMatrix; o.fullRange = m_colorFullRange;
         o.transferFunc = m_transferFunc; o.hdrPeakNits = m_hdrPeakNits; o.hdrProtectPct = m_hdrProtect;
+        o.enabled = m_optEnabled != 0;
+        o.procEnabled = m_optProcEnabled; o.procScalePct = m_optProcScale;
+        o.resCapMode = m_resCapMode; o.resCapMultiply = m_resCapMultiply;
         return o;
     }
     // dlssnr::SetOptions has its own SRWLock, so PushOptions NEVER needs m_lock and never stalls UI!
@@ -738,24 +783,54 @@ private:
     void DoInit(int w, int h, int wantScale, int wantModel, bool want10Bit) {
         EnterCriticalSection(&m_lock);
         m_ready = false;
+        m_passthroughReady = false;
         LeaveCriticalSection(&m_lock);
         char log[MAX_PATH]; _snprintf_s(log, sizeof(log), _TRUNCATE, "%ls\\%ls", g_dir, kLogName);
         LogRaw("engine: init %dx%d (%s)...", w, h, want10Bit ? "10-bit P010" : "8-bit NV12");
         // Never overwrite live UI options from INI once SeedOptionsOnce() has run!
-        EnterCriticalSection(&m_lock);
         EnterCriticalSection(&m_optLock);
         const dlssnr::Options snap = OptsLocked();
         LeaveCriticalSection(&m_optLock);
         dlssnr::SetOptions(snap);
-        const bool ok = dlssnr::Init(w, h, g_dir, log, wantScale, wantModel, want10Bit);
-        if (ok) {
-            m_w = dlssnr::Width(); m_h = dlssnr::Height(); m_is10Bit = dlssnr::Is10Bit();
-            m_scale = wantScale; m_appliedScale = dlssnr::ProcScalePercent();
-            m_model = wantModel; m_appliedModel = dlssnr::ModelPreset();
-            m_modelFellBack = dlssnr::ModelFellBack();
-            m_ready = true; m_failed = false;
+
+        bool ok = false;
+        if (m_directSubrectMode && wantScale == 100 && !dlssnr::D3D12NgxCoreReady()) {
+            // Phase A (<100ms): bring up D3D12 device + frame resources and immediately release m_lock
+            // so DlssNrRenderer64 can open its SwapChain and present original passthrough at 60fps.
+            EnterCriticalSection(&m_lock);
+            const bool lightOk = dlssnr::D3D12PreparePassthrough(w, h, g_dir, log, want10Bit);
+            if (lightOk) {
+                m_w = w; m_h = h; m_is10Bit = want10Bit;
+                m_passthroughReady = true;
+            }
+            LeaveCriticalSection(&m_lock);
+            if (lightOk) {
+                // Phase B (~4.8s, UNLOCKED): cold-init NGX core in background while video plays smoothly.
+                const bool ngxOk = dlssnr::D3D12WarmupNgxCoreUnlocked();
+                // Phase C (~0.2s): attach NGX feature(s) and seamlessly flip into DLSSNR.
+                EnterCriticalSection(&m_lock);
+                ok = ngxOk && dlssnr::D3D12FinishNgxInit(w, h, want10Bit, wantModel);
+                if (ok) {
+                    m_w = dlssnr::Width(); m_h = dlssnr::Height(); m_is10Bit = dlssnr::Is10Bit();
+                    m_scale = wantScale; m_appliedScale = dlssnr::ProcScalePercent();
+                    m_model = wantModel; m_appliedModel = dlssnr::ModelPreset();
+                    m_modelFellBack = dlssnr::ModelFellBack();
+                    m_ready = true; m_failed = false;
+                }
+                LeaveCriticalSection(&m_lock);
+            }
+        } else {
+            EnterCriticalSection(&m_lock);
+            ok = dlssnr::Init(w, h, g_dir, log, wantScale, wantModel, want10Bit);
+            if (ok) {
+                m_w = dlssnr::Width(); m_h = dlssnr::Height(); m_is10Bit = dlssnr::Is10Bit();
+                m_scale = wantScale; m_appliedScale = dlssnr::ProcScalePercent();
+                m_model = wantModel; m_appliedModel = dlssnr::ModelPreset();
+                m_modelFellBack = dlssnr::ModelFellBack();
+                m_ready = true; m_failed = false;
+            }
+            LeaveCriticalSection(&m_lock);
         }
-        LeaveCriticalSection(&m_lock);
         if (g_shared) {
             g_shared->engineReady = ok ? 1 : 0;
             g_shared->engineGaveUp = m_latch.gaveUp ? 1 : 0;
@@ -769,7 +844,7 @@ private:
                        m_w, m_h, dlssnr::ProcWidth(), dlssnr::ProcHeight(), wantScale, m_appliedScale, wantModel, m_appliedModel);
         else    LogRaw("engine: init FAILED %dx%d at %d%% -> passthrough", w, h, wantScale);
     }
-    volatile bool m_ready = false, m_failed = false, m_quit = false;
+    volatile bool m_ready = false, m_passthroughReady = false, m_failed = false, m_quit = false;
     int  m_w = 0, m_h = 0, m_scale = 100, m_appliedScale = 100, m_model = -1, m_appliedModel = 0;
     bool m_is10Bit = false, m_modelFellBack = false, m_seeded = false;
     HANDLE m_thread = nullptr, m_evtWake = nullptr;
@@ -781,8 +856,9 @@ private:
     dlssnr::LayerCfg m_layers[dlssnr::kMaxLayers];
     int   m_layerCount = 1, m_selLayer = 0, m_optMaxLagMs = 0, m_extrapPct = 100, m_procUps = 2;
     int   m_flowMode = 0, m_colorMatrix = dlssnr::kColorBt709, m_transferFunc = dlssnr::kTransferSdr;
-    int   m_hdrProtect = 90, m_optProcScale = 50, m_optModel = 0;
-    bool  m_optDropFrames = true, m_optProcEnabled = false, m_colorFullRange = false, m_colorExplicit = false;
+    int   m_hdrProtect = 90, m_optProcScale = 50, m_optModel = 0, m_resCapMode = 0;
+    bool  m_optDropFrames = true, m_optProcEnabled = false, m_resCapMultiply = true, m_directSubrectMode = false;
+    bool  m_colorFullRange = false, m_colorExplicit = false;
     float m_hdrPeakNits = 1000.0f;
     volatile double m_lastProcessMs = 0.0, m_frameIntervalMs = 0.0;
 };
@@ -2122,13 +2198,15 @@ static HRESULT RegisterComServer(bool reg) {
 STDAPI DllRegisterServer() {
     InitModuleDir(g_hModule);
     HRESULT hrCom = RegisterComServer(true);
+    LogRaw("register: RegisterComServer hr=0x%08X", (unsigned)hrCom);
     IFilterMapper2* pMapper = nullptr;
     HRESULT hr = CoCreateInstance(CLSID_FilterMapper2, nullptr, CLSCTX_INPROC_SERVER, IID_IFilterMapper2, (void**)&pMapper);
-    if (FAILED(hr)) return FAILED(hrCom) ? hrCom : hr;
+    if (FAILED(hr)) { LogRaw("register: CoCreateInstance(FilterMapper2) hr=0x%08X", (unsigned)hr); return FAILED(hrCom) ? hrCom : hr; }
     dlssnr::RegDesc rd;
     dlssnr::BuildFilterRegDesc(rd, &MEDIASUBTYPE_P010_G);
     hr = pMapper->RegisterFilter(CLSID_DlssNrFilter, kFilterName, nullptr, &CLSID_LegacyAmFilterCategory, nullptr, &rd.rf2);
     pMapper->Release();
+    LogRaw("register: IFilterMapper2::RegisterFilter hr=0x%08X", (unsigned)hr);
     if (FAILED(hr)) return hr;
     return FAILED(hrCom) ? hrCom : S_OK;
 }
@@ -2230,6 +2308,7 @@ extern "C" int __stdcall DlssNrZc_Status(int* outEnabled, int* outReady, int* ou
     if (outGpuMs)    *outGpuMs    = eng.LastProcessMs();
     return (en && rd) ? 1 : 0;
 }
+#include "../renderer_d3d12/dlssnr_dshow_d3d12_bridge.inl"
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);

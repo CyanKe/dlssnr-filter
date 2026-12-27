@@ -744,6 +744,46 @@ static void TestZeroCopyFormatRules() {
           "ZeroCopy: fast CopyResource eligibility enforces 100% SDR matching fmtWork & extrap==100");
 }
 
+static void TestAdaptiveResAndDebounce() {
+    auto r1 = dlssnr::ComputeAdaptiveProcSize(3840, 2160, dlssnr::kResCapMonitor, true, false, 100, 1920, 1080, 0, 0);
+    Check(r1.w == 1920 && r1.h == 1080 && r1.capped, "AdaptiveRes: 4K on 1080p monitor caps to exact 1920x1080");
+
+    auto r2 = dlssnr::ComputeAdaptiveProcSize(1920, 1080, dlssnr::kResCapMonitor, true, false, 100, 3840, 2160, 0, 0);
+    Check(r2.w == 1920 && r2.h == 1080 && !r2.capped, "AdaptiveRes: 1080p on 4K monitor stays 1920x1080 (no upscale)");
+
+    auto rMul = dlssnr::ComputeAdaptiveProcSize(3840, 2160, dlssnr::kResCapMonitor, true,  true, 90, 1920, 1080, 0, 0);
+    auto rOrg = dlssnr::ComputeAdaptiveProcSize(3840, 2160, dlssnr::kResCapMonitor, false, true, 90, 1920, 1080, 0, 0);
+    Check(rMul.w == 1728 && rMul.h == 976 && (rMul.w % 16 == 0) && (rMul.h % 16 == 0) && rMul.capped,
+          "AdaptiveRes: multiply=true applies 1080p * 90% aligned to 16px (1728x976)");
+    Check(rOrg.w == 3456 && rOrg.h == 1952 && (rOrg.w % 16 == 0) && (rOrg.h % 16 == 0) && !rOrg.capped,
+          "AdaptiveRes: multiply=false uses original 4K * 90% aligned to 16px (3456x1952)");
+
+    auto rWin = dlssnr::ComputeAdaptiveProcSize(3840, 2160, dlssnr::kResCapWindow, true, false, 100, 3840, 2160, 1461, 822);
+    Check((rWin.w % 16 == 0) && (rWin.h % 16 == 0) && rWin.w >= 1280 && rWin.h >= 720 && rWin.w <= 1472 && rWin.capped,
+          "AdaptiveRes: arbitrary window 1461x822 aligns cleanly to 16px");
+    auto rFloor = dlssnr::ComputeAdaptiveProcSize(3840, 2160, dlssnr::kResCapWindow, true, false, 100, 3840, 2160, 640, 360);
+    Check(rFloor.w == 1280 && rFloor.h == 720 && rFloor.capped,
+          "AdaptiveRes: tiny 640x360 window clamped to 720p floor (1280x720)");
+
+    auto rSmall = dlssnr::ComputeAdaptiveProcSize(640, 480, dlssnr::kResCapWindow, true, false, 100, 1920, 1080, 400, 300);
+    Check(rSmall.w <= 640 && rSmall.h <= 480 && rSmall.w > 0 && rSmall.h > 0,
+          "AdaptiveRes: sub-720p source never upscaled to 720p");
+
+    dlssnr::ResizeDebouncer db;
+    Check(db.Update(1920, 1080, false, 0.0, 500.0) && db.activeW == 1920 && db.activeH == 1080,
+          "Debounce: first valid size commits immediately");
+    Check(!db.Update(1600, 896, false, 100.0, 500.0) && db.activeW == 1920,
+          "Debounce: new size at t=100ms stays pending");
+    Check(!db.Update(1456, 816, false, 350.0, 500.0) && db.activeW == 1920,
+          "Debounce: continuous drag resets 500ms timer");
+    Check(!db.Update(1456, 816, false, 800.0, 500.0) && db.activeW == 1920,
+          "Debounce: 450ms after drag stop still pending");
+    Check(db.Update(1456, 816, false, 860.0, 500.0) && db.activeW == 1456 && db.activeH == 816,
+          "Debounce: commits cleanly after >=500ms settle");
+    Check(!db.Update(0, 0, true, 2000.0, 500.0) && db.activeW == 1456 && db.activeH == 816,
+          "Debounce: minimized window preserves active size and clears pending");
+}
+
 int main(int argc, char** argv) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     TestLayersAndIni();
@@ -754,6 +794,7 @@ int main(int argc, char** argv) {
     TestDropPolicyProperties();
     TestRegistrationDescriptors();
     TestZeroCopyFormatRules();
+    TestAdaptiveResAndDebounce();
 
     wchar_t dllPath[MAX_PATH] = L"app\\dlssnr_dshow.dll";
     if (argc > 1) MultiByteToWideChar(CP_ACP, 0, argv[1], -1, dllPath, _countof(dllPath));

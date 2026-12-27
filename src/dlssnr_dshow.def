@@ -19,3 +19,17 @@ EXPORTS
     DlssNrZc_Configure
     DlssNrZc_Process
     DlssNrZc_Status
+    DlssNrD3D12_Attach
+    DlssNrD3D12_Detach
+    DlssNrD3D12_GetObjects
+    DlssNrD3D12_GetState
+    DlssNrD3D12_WaitIdle
+    DlssNrD3D12_SetDisplayCaps
+    DlssNrD3D12_GetParamRevision
+    DlssNrD3D12_GetColorState
+    DlssNrD3D12_PreviewWanted
+    DlssNrD3D12_PreviewSetPaused
+    DlssNrD3D12_PreviewPush
+    DlssNrD3D12_PreviewCount
+    DlssNrD3D12_ReadbackLastYuv
+    DlssNrD3D12_RenderFrame
