@@ -595,7 +595,14 @@ public:
     void SetProcUps(int mode)    { SetIntOpt(m_procUps,    dlssnr::LayerClampInt(mode, 0, 2)); }
     void SetExtrap(int pct)      { SetIntOpt(m_extrapPct,  dlssnr::LayerClampInt(pct, 100, 400)); }
     void SetHdrProtect(int pct)  { SetIntOpt(m_hdrProtect, dlssnr::LayerClampInt(pct, 0, 100)); }
-    void SetEnabled(bool en)     { EnterCriticalSection(&m_optLock); m_optEnabled = en; LeaveCriticalSection(&m_optLock); PushOptions(); }
+    void SetEnabled(bool en) {
+        EnterCriticalSection(&m_optLock);
+        const bool turnedOn = en && !m_optEnabled;
+        m_optEnabled = en;
+        LeaveCriticalSection(&m_optLock);
+        PushOptions();
+        if (turnedOn && m_evtWake) SetEvent(m_evtWake);
+    }
     void SetModel(int preset) {
         preset = dlssnr::ModelClamp(preset);
         EnterCriticalSection(&m_optLock);
@@ -664,9 +671,11 @@ public:
         l.pctTone = (int)(tone * 100.0f + 0.5f); l.pctStruct = (int)(strct * 100.0f + 0.5f);
         l.pctSkin = (int)(skin * 100.0f + 0.5f); l.autoMask = autoMask ? 1 : 0;
         m_layers[m_selLayer] = dlssnr::LayerClamp(l);
+        const bool turnedOn = enabled && !m_optEnabled;
         m_optEnabled = enabled;
         LeaveCriticalSection(&m_optLock);
         PushOptions();
+        if (turnedOn && m_evtWake) SetEvent(m_evtWake);
     }
     // Synchronous path (used while paused / preview rebuild).
     bool ProcessYuv(const BYTE* inY, int inYStride, const BYTE* inUV, int inUVStride,
@@ -752,6 +761,21 @@ private:
                            (LPCWSTR)&Engine::CreatePinned, &self);
         return new Engine();
     }
+    static DWORD WINAPI NgxWarmupProc(LPVOID self) {
+        Engine* e = (Engine*)self;
+        const bool ok = dlssnr::D3D12WarmupNgxCoreUnlocked();
+        InterlockedExchange(&e->m_ngxWarmupState, ok ? 2 : -1);
+        if (e->m_evtWake) SetEvent(e->m_evtWake);
+        return 0;
+    }
+    void EnsureNgxWarmupStarted() {
+        if (dlssnr::D3D12NgxCoreReady()) { InterlockedExchange(&m_ngxWarmupState, 2); return; }
+        if (InterlockedCompareExchange(&m_ngxWarmupState, 1, 0) == 0) {
+            HANDLE th = CreateThread(nullptr, 0, &Engine::NgxWarmupProc, this, 0, nullptr);
+            if (th) CloseHandle(th);
+            else InterlockedExchange(&m_ngxWarmupState, -1);
+        }
+    }
     void Run() {
         for (;;) {
             if (m_quit) return;
@@ -761,11 +785,51 @@ private:
             const int w = (int)m_wantW, h = (int)m_wantH, scale = (int)m_wantScale,
                       model = (int)m_wantModel, want10 = (int)m_want10Bit;
             LeaveCriticalSection(&m_reqLock);
-            const bool needInit = (w > 0 && h > 0) &&
+            const bool directMode = m_directSubrectMode && scale == 100;
+            const bool enabled = m_optEnabled != 0;
+            const bool needPassthrough = directMode && (w > 0 && h > 0) &&
+                !((m_ready || m_passthroughReady) && m_w == w && m_h == h && (m_is10Bit ? 1 : 0) == want10);
+            const bool needNgx = (w > 0 && h > 0) && (!directMode || enabled) &&
                 !(m_ready && m_w == w && m_h == h && m_scale == scale &&
                   m_model == model && (m_is10Bit ? 1 : 0) == want10);
             LeaveCriticalSection(&m_lock);
-            if (needInit) {
+
+            if (needPassthrough) {
+                char log[MAX_PATH]; _snprintf_s(log, sizeof(log), _TRUNCATE, "%ls\\%ls", g_dir, kLogName);
+                EnterCriticalSection(&m_optLock);
+                const dlssnr::Options snap = OptsLocked();
+                LeaveCriticalSection(&m_optLock);
+                dlssnr::SetOptions(snap);
+                EnterCriticalSection(&m_lock);
+                m_ready = false;
+                m_passthroughReady = false;
+                const bool lightOk = dlssnr::D3D12PreparePassthrough(w, h, g_dir, log, want10 != 0);
+                if (lightOk) {
+                    m_w = w; m_h = h; m_is10Bit = (want10 != 0);
+                    m_passthroughReady = true;
+                }
+                LeaveCriticalSection(&m_lock);
+                if (g_shared) {
+                    g_shared->engineReady = 0;
+                    if (lightOk) { g_shared->engineW = w; g_shared->engineH = h; }
+                }
+                if (lightOk && enabled && !dlssnr::D3D12NgxCoreReady()) EnsureNgxWarmupStarted();
+                if (!lightOk) Sleep(250);
+                continue;
+            }
+            if (needNgx) {
+                if (directMode && !dlssnr::D3D12NgxCoreReady()) {
+                    const LONG ws = InterlockedCompareExchange(&m_ngxWarmupState, 0, 0);
+                    if (ws == -1) {
+                        WaitForSingleObject(m_evtWake, 500);
+                        continue;
+                    }
+                    EnsureNgxWarmupStarted();
+                    // Keep the worker free so dynamic media-type switches (e.g. 4K dummy -> 1080p)
+                    // rebuild instant passthrough in ~25ms instead of waiting 3s for TryInitNgx!
+                    WaitForSingleObject(m_evtWake, 200);
+                    continue;
+                }
                 const bool wasGaveUp = m_latch.gaveUp;
                 if (!m_latch.BeginAttempt(w, h, scale, model, want10)) {
                     if (!wasGaveUp) LogRaw("engine: giving up on %dx%d (10bit=%d) after %d failed attempts", w, h, want10, m_latch.tries);
@@ -781,10 +845,6 @@ private:
         }
     }
     void DoInit(int w, int h, int wantScale, int wantModel, bool want10Bit) {
-        EnterCriticalSection(&m_lock);
-        m_ready = false;
-        m_passthroughReady = false;
-        LeaveCriticalSection(&m_lock);
         char log[MAX_PATH]; _snprintf_s(log, sizeof(log), _TRUNCATE, "%ls\\%ls", g_dir, kLogName);
         LogRaw("engine: init %dx%d (%s)...", w, h, want10Bit ? "10-bit P010" : "8-bit NV12");
         // Never overwrite live UI options from INI once SeedOptionsOnce() has run!
@@ -794,33 +854,23 @@ private:
         dlssnr::SetOptions(snap);
 
         bool ok = false;
-        if (m_directSubrectMode && wantScale == 100 && !dlssnr::D3D12NgxCoreReady()) {
-            // Phase A (<100ms): bring up D3D12 device + frame resources and immediately release m_lock
-            // so DlssNrRenderer64 can open its SwapChain and present original passthrough at 60fps.
+        if (m_directSubrectMode && wantScale == 100 && dlssnr::D3D12NgxCoreReady()) {
             EnterCriticalSection(&m_lock);
-            const bool lightOk = dlssnr::D3D12PreparePassthrough(w, h, g_dir, log, want10Bit);
-            if (lightOk) {
-                m_w = w; m_h = h; m_is10Bit = want10Bit;
+            m_ready = false;
+            ok = dlssnr::D3D12FinishNgxInit(w, h, want10Bit, wantModel);
+            if (ok) {
+                m_w = dlssnr::Width(); m_h = dlssnr::Height(); m_is10Bit = dlssnr::Is10Bit();
+                m_scale = wantScale; m_appliedScale = dlssnr::ProcScalePercent();
+                m_model = wantModel; m_appliedModel = dlssnr::ModelPreset();
+                m_modelFellBack = dlssnr::ModelFellBack();
                 m_passthroughReady = true;
+                m_ready = true; m_failed = false;
             }
             LeaveCriticalSection(&m_lock);
-            if (lightOk) {
-                // Phase B (~4.8s, UNLOCKED): cold-init NGX core in background while video plays smoothly.
-                const bool ngxOk = dlssnr::D3D12WarmupNgxCoreUnlocked();
-                // Phase C (~0.2s): attach NGX feature(s) and seamlessly flip into DLSSNR.
-                EnterCriticalSection(&m_lock);
-                ok = ngxOk && dlssnr::D3D12FinishNgxInit(w, h, want10Bit, wantModel);
-                if (ok) {
-                    m_w = dlssnr::Width(); m_h = dlssnr::Height(); m_is10Bit = dlssnr::Is10Bit();
-                    m_scale = wantScale; m_appliedScale = dlssnr::ProcScalePercent();
-                    m_model = wantModel; m_appliedModel = dlssnr::ModelPreset();
-                    m_modelFellBack = dlssnr::ModelFellBack();
-                    m_ready = true; m_failed = false;
-                }
-                LeaveCriticalSection(&m_lock);
-            }
         } else {
             EnterCriticalSection(&m_lock);
+            m_ready = false;
+            m_passthroughReady = false;
             ok = dlssnr::Init(w, h, g_dir, log, wantScale, wantModel, want10Bit);
             if (ok) {
                 m_w = dlssnr::Width(); m_h = dlssnr::Height(); m_is10Bit = dlssnr::Is10Bit();
@@ -848,7 +898,7 @@ private:
     int  m_w = 0, m_h = 0, m_scale = 100, m_appliedScale = 100, m_model = -1, m_appliedModel = 0;
     bool m_is10Bit = false, m_modelFellBack = false, m_seeded = false;
     HANDLE m_thread = nullptr, m_evtWake = nullptr;
-    volatile LONG m_wantW = 0, m_wantH = 0, m_wantScale = 100, m_wantModel = 0, m_want10Bit = 0, m_sessionReset = 0, m_paramRev = 0;
+    volatile LONG m_wantW = 0, m_wantH = 0, m_wantScale = 100, m_wantModel = 0, m_want10Bit = 0, m_sessionReset = 0, m_paramRev = 0, m_ngxWarmupState = 0;
     CRITICAL_SECTION m_lock{}, m_reqLock{};
     mutable CRITICAL_SECTION m_optLock{};
     dlssnr::RebuildLatch m_latch;

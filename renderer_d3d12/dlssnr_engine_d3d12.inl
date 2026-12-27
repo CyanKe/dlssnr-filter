@@ -271,7 +271,7 @@ bool D3D12PassthroughReady() {
 bool D3D12PreparePassthrough(int width, int height, const wchar_t* moduleDir, const char* logPath, bool is10Bit) {
     if (!g_logCsInit) { InitializeCriticalSection(&g_logCs); g_logCsInit = true; }
     if (logPath && logPath[0]) strncpy_s(g_logPath, sizeof(g_logPath), logPath, _TRUNCATE);
-    if (moduleDir && moduleDir[0]) wcsncpy_s(g_dirW, moduleDir, _TRUNCATE);
+    if (!g_dirW[0] && moduleDir && moduleDir[0]) wcsncpy_s(g_dirW, moduleDir, _TRUNCATE);
     if (!g_dirW[0] || width <= 0 || height <= 0) return false;
     const double t0 = EngNowMs();
     if (!g.dev && !CreateDeviceQueueAndCmd()) return false;
