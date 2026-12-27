@@ -167,6 +167,7 @@ struct VideoGeometry {
     int bufW, bufH;    // allocated bitmap dimensions (row stride = bufW pixels)
     int stridePx;      // abs(biWidth): row stride in pixels
     int left, top;     // rcSource origin
+    int arX, arY;      // display aspect ratio (DAR) from VIDEOINFOHEADER2, or w:h
 };
 static bool GetVideoGeometry(const AM_MEDIA_TYPE* p, VideoGeometry& g) {
     ZeroMemory(&g, sizeof(g));
@@ -178,12 +179,20 @@ static bool GetVideoGeometry(const AM_MEDIA_TYPE* p, VideoGeometry& g) {
     g.bufW = g.stridePx = g.w = bw;
     g.bufH = g.h = bh;
     g.left = g.top = 0;
+    g.arX = g.w; g.arY = g.h;
     if (p->formattype == FORMAT_VideoInfo2 && p->cbFormat >= sizeof(VIDEOINFOHEADER2)) {
-        const RECT rs = ((const VIDEOINFOHEADER2*)p->pbFormat)->rcSource;
+        const auto* v2 = (const VIDEOINFOHEADER2*)p->pbFormat;
+        const RECT rs = v2->rcSource;
         if (rs.right > rs.left && rs.bottom > rs.top) {
             if (rs.left < 0 || rs.top < 0 || rs.right > bw || rs.bottom > bh) return false;
             g.left = rs.left; g.top = rs.top;
             g.w = rs.right - rs.left; g.h = rs.bottom - rs.top;
+            g.arX = g.w; g.arY = g.h;
+        }
+        if (v2->dwPictAspectRatioX > 0 && v2->dwPictAspectRatioY > 0 &&
+            v2->dwPictAspectRatioX <= 65536 && v2->dwPictAspectRatioY <= 65536) {
+            g.arX = (int)v2->dwPictAspectRatioX;
+            g.arY = (int)v2->dwPictAspectRatioY;
         }
     }
     return g.w > 0 && g.h > 0 && g.w <= 16384 && g.h <= 16384;
@@ -428,7 +437,7 @@ private:
 };
 
 // -------------------------------------------------------------- main filter
-class CDlssNrRendererFilter : public IBaseFilter, public IVideoWindow, public IBasicVideo,
+class CDlssNrRendererFilter : public IBaseFilter, public IVideoWindow, public IBasicVideo2,
                                public ISpecifyPropertyPages, public IInputOwnerCallbacks {
 public:
     CDlssNrRendererFilter();
@@ -564,6 +573,13 @@ public:
     STDMETHODIMP GetCurrentImage(long* pBufferSize, long* pDIBImage) override;
     STDMETHODIMP IsUsingDefaultSource() override { return S_OK; }
     STDMETHODIMP IsUsingDefaultDestination() override { return S_OK; }
+    // ---- IBasicVideo2 ----
+    STDMETHODIMP GetPreferredAspectRatio(long* plAspectX, long* plAspectY) override {
+        if (!plAspectX || !plAspectY) return E_POINTER;
+        *plAspectX = (m_arX > 0) ? m_arX : m_w;
+        *plAspectY = (m_arY > 0) ? m_arY : m_h;
+        return S_OK;
+    }
 
     // ---- callbacks from pin / stream ----
     HRESULT OnReceive(IMediaSample* pSample);
@@ -610,6 +626,7 @@ private:
     volatile LONG m_pausedPreroll;
     LONG m_engineGen;
     int m_w, m_h;
+    int m_arX, m_arY;
     bool m_is10;
     int m_matrix; bool m_fullRange; int m_transfer; float m_peakNits;
     double m_frameMs;
@@ -716,7 +733,7 @@ CDlssNrRendererFilter::CDlssNrRendererFilter()
     : m_ref(1), m_pin(nullptr), m_graph(nullptr), m_clock(nullptr), m_state(State_Stopped),
       m_flushing(1), m_inReceive(0), m_needReset(1), m_wakeEvent(nullptr), m_ptsEvent(nullptr),
       m_tStart(0), m_segStart(0), m_segRate(1.0), m_pausedPreroll(1), m_engineGen(0),
-      m_w(0), m_h(0), m_is10(false), m_matrix(0), m_fullRange(false), m_transfer(0), m_peakNits(1000.0f),
+      m_w(0), m_h(0), m_arX(0), m_arY(0), m_is10(false), m_matrix(0), m_fullRange(false), m_transfer(0), m_peakNits(1000.0f),
       m_frameMs(1000.0 / 60.0), m_owner(nullptr), m_hwnd(nullptr), m_drain(nullptr),
       m_style(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN), m_styleEx(0), m_windowState(SW_SHOWNORMAL),
       m_visible(true), m_autoShow(true), m_bgPalette(false), m_fullScreenMode(false),
@@ -779,7 +796,8 @@ STDMETHODIMP CDlssNrRendererFilter::QueryInterface(REFIID riid, void** ppv) {
     if (riid == IID_IMediaFilter) { *ppv = static_cast<IMediaFilter*>(static_cast<IBaseFilter*>(this)); AddRef(); return S_OK; }
     if (riid == IID_IPersist) { *ppv = static_cast<IPersist*>(static_cast<IBaseFilter*>(this)); AddRef(); return S_OK; }
     if (riid == IID_IVideoWindow) { *ppv = static_cast<IVideoWindow*>(this); AddRef(); return S_OK; }
-    if (riid == IID_IBasicVideo) { *ppv = static_cast<IBasicVideo*>(this); AddRef(); return S_OK; }
+    if (riid == IID_IBasicVideo)  { *ppv = static_cast<IBasicVideo*>(this); AddRef(); return S_OK; }
+    if (riid == IID_IBasicVideo2) { *ppv = static_cast<IBasicVideo2*>(this); AddRef(); return S_OK; }
     if (riid == IID_ISpecifyPropertyPages) { *ppv = static_cast<ISpecifyPropertyPages*>(this); AddRef(); return S_OK; }
     if (riid == IID_IDispatch) { *ppv = static_cast<IDispatch*>(static_cast<IVideoWindow*>(this)); AddRef(); return S_OK; }
     static int s_qiLog = -1;
@@ -976,7 +994,9 @@ static void QueryWindowPhysicalCaps(HWND child, HWND owner, RECT fallbackRect,
 
 void CDlssNrRendererFilter::ApplyRect() {
     if (!m_hwnd) return;
-    RECT fit = FitAspectRect(m_rect, m_w, m_h);
+    const int darW = (m_arX > 0 && m_arY > 0) ? m_arX : m_w;
+    const int darH = (m_arX > 0 && m_arY > 0) ? m_arY : m_h;
+    RECT fit = FitAspectRect(m_rect, darW, darH);
     int w = fit.right - fit.left, h = fit.bottom - fit.top;
     if (w <= 0) w = 1; if (h <= 0) h = 1;
     SetWindowPos(m_hwnd, nullptr, fit.left, fit.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE | (m_visible ? SWP_SHOWWINDOW : 0));
@@ -997,7 +1017,9 @@ bool CDlssNrRendererFilter::CreateChildWindow() {
     if (h <= 0) h = m_h > 0 ? m_h : 360;
     const int l = m_rect.left, t = m_rect.top;
     m_rect = RECT{ l, t, l + w, t + h };
-    RECT fit = FitAspectRect(m_rect, m_w, m_h);
+    const int darW = (m_arX > 0 && m_arY > 0) ? m_arX : m_w;
+    const int darH = (m_arX > 0 && m_arY > 0) ? m_arY : m_h;
+    RECT fit = FitAspectRect(m_rect, darW, darH);
     m_hwnd = CreateWindowExW(m_styleEx, kChildClass, L"", (DWORD)m_style,
                              fit.left, fit.top, fit.right - fit.left, fit.bottom - fit.top,
                              m_owner, nullptr, g_hModule, this);
@@ -1132,21 +1154,44 @@ void CDlssNrRendererFilter::OnMediaTypeChanged(const AM_MEDIA_TYPE* mt) {
     VideoGeometry vg{};
     if (!GetVideoGeometry(mt, vg)) return;
     const int nw = vg.w, nh = vg.h;
+    const int narX = (vg.arX > 0 && vg.arY > 0) ? vg.arX : nw;
+    const int narY = (vg.arX > 0 && vg.arY > 0) ? vg.arY : nh;
     const bool n10 = IsP010Type(mt);
     const double nfms = FrameMsOf(mt);
     int m = 0; bool full = false; int tf = 0; ExtractColorInfo(mt, nw, nh, &m, &full, &tf);
-    const bool changed = (nw != m_w || nh != m_h || n10 != m_is10 || m != m_matrix || full != m_fullRange || tf != m_transfer);
-    m_w = nw; m_h = nh; m_is10 = n10; m_matrix = m; m_fullRange = full; m_transfer = tf; m_frameMs = nfms;
+    const bool geomChanged = (nw != m_w || nh != m_h || n10 != m_is10);
+    const bool arChanged = (narX != m_arX || narY != m_arY);
+    const bool changed = (geomChanged || arChanged || m != m_matrix || full != m_fullRange || tf != m_transfer);
+    m_w = nw; m_h = nh; m_arX = narX; m_arY = narY; m_is10 = n10; m_matrix = m; m_fullRange = full; m_transfer = tf; m_frameMs = nfms;
     m_src = RECT{0,0,m_w,m_h}; m_dst = RECT{0,0,m_w,m_h};
-    if (!m_userRect) m_rect = RECT{0,0,m_w,m_h};
+    if (!m_userRect) {
+        int dispW = m_w, dispH = m_h;
+        if (m_arX > 0 && m_arY > 0 && (long long)m_arX * m_h != (long long)m_arY * m_w) {
+            if ((long long)m_arX * m_h > (long long)m_arY * m_w)
+                dispW = (int)((long long)m_h * m_arX / m_arY);
+            else
+                dispH = (int)((long long)m_w * m_arY / m_arX);
+        }
+        m_rect = RECT{0, 0, dispW, dispH};
+    }
     if (m_hwnd) ApplyRect();
-    InterlockedExchange(&m_needReset, 1);
-    InterlockedIncrement(&m_engineGen);
-    m_rendererReady = false;
-    Log("media type: %dx%d (buf %dx%d stride %d rc %d,%d) %s %.3fms matrix=%d full=%d tf=%d%s", nw, nh,
-        vg.bufW, vg.bufH, vg.stridePx, vg.left, vg.top, n10 ? "P010" : "NV12",
+    if (geomChanged) {
+        InterlockedExchange(&m_needReset, 1);
+        InterlockedIncrement(&m_engineGen);
+        m_rendererReady = false;
+    }
+    if ((geomChanged || arChanged) && m_graph) {
+        IMediaEventSink* sink = nullptr;
+        if (SUCCEEDED(m_graph->QueryInterface(IID_IMediaEventSink, (void**)&sink)) && sink) {
+            sink->Notify(EC_VIDEO_SIZE_CHANGED, MAKELPARAM(m_w, m_h), 0);
+            sink->Release();
+        }
+    }
+    Log("media type: %dx%d (buf %dx%d stride %d rc %d,%d ar %d:%d) %s %.3fms matrix=%d full=%d tf=%d%s", nw, nh,
+        vg.bufW, vg.bufH, vg.stridePx, vg.left, vg.top, m_arX, m_arY, n10 ? "P010" : "NV12",
         nfms, m, full ? 1 : 0, tf, changed ? " (changed)" : "");
-    ConfigureEngineForMedia(mt);
+    if (geomChanged || m != m_matrix || full != m_fullRange || tf != m_transfer || changed)
+        ConfigureEngineForMedia(mt);
 }
 
 HRESULT CDlssNrRendererFilter::ConfigureEngineForMedia(const AM_MEDIA_TYPE* mt) {
@@ -1503,7 +1548,6 @@ HRESULT CDlssNrRendererFilter::OnReceive(IMediaSample* pSample) {
     if (pSample->GetMediaType(&sampleMt) == S_OK && sampleMt) {
         if (IsSupportedType(sampleMt) && m_pin) {
             m_pin->UpdateType(sampleMt);
-            m_rendererReady = false;
         }
         FreeMediaType(*sampleMt); CoTaskMemFree(sampleMt);
     }
